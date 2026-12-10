@@ -101,6 +101,22 @@ SkinInfo_t GetSkin(const uintptr_t item)
 }
 
 
+// Helper: resolve o CModelState da entidade e grava m_MeshGroupMask (e o dirty
+// mask interno, se o ponteiro existir). Em CS2 moderno o jogo reescreve
+// m_MeshGroupMask a partir de CDirtyModelInfo a cada frame — por isso também
+// gravamos em (m_pDirtyModelData + 0x10), que é o caminho "persistente".
+// Se o hardcoded m_pDirtyModelData estiver desatualizado, a escrita do dirty
+// mask simplesmente não acontece (ponteiros inválidos são ignorados) e o mesh
+// mask ainda é aplicado via fallback.
+inline void WriteMeshMaskToModel(const uintptr_t model, const uint64_t mask)
+{
+    const uintptr_t dirtyAttributes = mem.Read<uintptr_t>(model + Offsets::m_pDirtyModelData);
+    if (dirtyAttributes && dirtyAttributes > 0x10000 && dirtyAttributes < 0x7FFFFFFFFFFFULL)
+        mem.Write<uint64_t>(dirtyAttributes + Offsets::m_DrityMeshGroupMask, mask);
+
+    mem.Write<uint64_t>(model + Offsets::m_MeshGroupMask, mask);
+}
+
 void SetMeshMask(const uintptr_t ent, const uint64_t mask)
 {
     if (!ent) return;
@@ -109,17 +125,14 @@ void SetMeshMask(const uintptr_t ent, const uint64_t mask)
 
     const uintptr_t model = node + Offsets::m_modelState;
 
-    const uintptr_t dirtyAttributes = mem.Read<uintptr_t>(model + Offsets::m_pDirtyModelData);
-    if (dirtyAttributes && dirtyAttributes > 0x10000)
-        mem.Write<uint64_t>(dirtyAttributes + Offsets::m_DrityMeshGroupMask, mask);
-
-    // Máximo 3 tentativas — evita loop infinito quando entidade é destruída no lobby
+    // BUGFIX: antes havia um loop `for (int i = 0; i < 700; i++)` escrevendo o
+    // MESMO endereço 700 vezes por tentativa, com Sleep(5) entre tentativas.
+    // Isso bloqueava o loop principal por ~15ms POR ARMA (e mais ~15ms para a
+    // arma HUD) e não aumentava a chance de sucesso — a primeira escrita já
+    // vale. Agora fazemos poucas escritas idempotentes sem travar o tick.
     for (int attempt = 0; attempt < 3; attempt++)
     {
-        for (int i = 0; i < 700; i++)
-            mem.Write<uint64_t>(model + Offsets::m_MeshGroupMask, mask);
-
-        Sleep(5);
+        WriteMeshMaskToModel(model, mask);
 
         if (mem.Read<uint64_t>(model + Offsets::m_MeshGroupMask) == mask)
             break;
@@ -137,28 +150,43 @@ void UpdateHud(const uintptr_t weapon, const uint32_t delay = 200)
     mem.Write<uint32_t>(Identity + Offsets::m_flags, NULL);
 }
 
-void UpdateWeapons(const std::vector<uintptr_t> weapons)
+// Regenera os modelos de skin no jogo.
+//
+// BUGFIX CRÍTICO: esta função costumava, logo depois de chamar
+// RegenerateWeaponSkins, ZERAR m_nFallbackPaintKit e REMOVER os atributos
+// dinâmicos (econItemAttributeManager.Remove) de todas as armas não-faca —
+// ou seja, apagava exatamente a skin que o loop principal tinha acabado de
+// aplicar. Como RegenerateWeaponSkins é executada em outro thread remoto, a
+// limpeza "vencia" a aplicação em muitos ticks: a arma voltava a renderizar a
+// skin padrão (vanilla). A limpeza correta já acontece no início do ciclo
+// seguinte do loop principal (ForceUpdate -> m_iItemIDHigh = 0 -> Remove via
+// Create), então aqui apenas disparamos a regeneração.
+void UpdateWeapons(const std::vector<uintptr_t>& weapons)
 {
-    mem.CallThread(Sigs::RegenerateWeaponSkins);
+    (void)weapons; // mantido por compatibilidade com main.cpp
 
-    // Clean up fallback paint kits — but skip knives so their skin persists
-    for (const uintptr_t& weapon : weapons)
+    if (!Sigs::RegenerateWeaponSkins)
     {
-        const uintptr_t item = weapon + Offsets::m_AttributeManager + Offsets::m_Item;
-        const uint16_t defIndex = mem.Read<uint16_t>(item + Offsets::m_iItemDefinitionIndex);
-
-        // Don't wipe the knife's paint kit — it was set intentionally
-        const bool isKnife = (defIndex == 42 || defIndex == 59 ||
-                               (defIndex >= 500 && defIndex <= 526));
-        if (isKnife) continue;
-
-        if (mem.Read<uint32_t>(weapon + Offsets::m_nFallbackPaintKit) == -1)
-            continue;
-
-        mem.Write<uint32_t>(weapon + Offsets::m_nFallbackPaintKit, -1);
-
-        econItemAttributeManager.Remove(item);
+        // O processo pode ter sido (re)iniciado desde o último scan — tenta
+        // localizar a assinatura novamente antes de desistir.
+        const uintptr_t regenerated = Sigs::FindRegenerateWeaponSkins();
+        if (regenerated)
+        {
+            const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = regenerated;
+            mem.Write<uint16_t>(regenerated + 0x52,
+                static_cast<uint16_t>(Offsets::m_AttributeManager + Offsets::m_Item +
+                                      Offsets::m_AttributeList + Offsets::m_Attributes));
+            std::cout << "[SIG] RegenerateWeaponSkins encontrada em runtime\n";
+        }
+        else
+        {
+            std::cerr << "[SIG] RegenerateWeaponSkins indisponivel - skins serao aplicadas "
+                         "apenas visualmente apos troca de arma/round\n";
+            return;
+        }
     }
+
+    mem.CallThread(Sigs::RegenerateWeaponSkins);
 }
 
 //inline uintptr_t GetVdata(const uintptr_t& pWeapon)

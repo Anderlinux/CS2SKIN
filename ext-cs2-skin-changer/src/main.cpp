@@ -41,6 +41,14 @@ int main()
                                       Offsets::m_AttributeList + Offsets::m_Attributes));
             std::cout << "RegenerateWeaponSkins patcheado\n";
         }
+        else
+        {
+            // Aviso explícito: sem essa função o jogo NUNCA regenera os modelos de
+            // skin — as mudanças ficam invisíveis dentro do jogo (skin padrão).
+            std::cerr << "AVISO: assinatura de RegenerateWeaponSkins nao encontrada!\n"
+                         "       As skins serao escritas na memoria mas o jogo nao vai\n"
+                         "       re-renderiza-las. Atualize as patterns em ext/sigs.h.\n";
+        }
     }
 
     // Dump síncrono — igual ao projeto de referência
@@ -55,6 +63,13 @@ int main()
 
     uintptr_t lastLocalPlayer = 0;
     uint8_t   lastLifeState   = 0;
+
+    // BUGFIX: o jogo rescreve m_iItemIDHigh / atributos dinâmicos quando o
+    // jogador troca de arma, morre ou inicia novo round. Sem reaplicação
+    // periódica, a skin some e volta a "skin padrão" mesmo depois de aplicada.
+    // A cada ~1,5s forçamos um ciclo de re-aplicação (barato: só escritas).
+    ULONGLONG lastReapply = GetTickCount64();
+    constexpr ULONGLONG kReapplyIntervalMs = 1500;
 
     while (true)
     {
@@ -102,6 +117,15 @@ int main()
             const std::vector<uintptr_t> weapons = GetWeapons(localPlayer);
             if (weapons.empty()) { Sleep(200); continue; }
 
+            // Reaplicção periódica — pega os casos em que o jogo resetou o estado
+            // sem mudança detectável de pawn/lifeState (troca de round, compra etc.)
+            const ULONGLONG now = GetTickCount64();
+            if (now - lastReapply >= kReapplyIntervalMs && !skinManager->Skins.empty())
+            {
+                ForceUpdate = true;
+                lastReapply = now;
+            }
+
             // Apply weapon skins
             for (const uintptr_t& weapon : weapons)
             {
@@ -126,6 +150,8 @@ int main()
                 if (!skin.Paint) continue;
 
                 mem.Write<uint32_t>(weapon + Offsets::m_nFallbackPaintKit, skin.Paint);
+                mem.Write<float>(weapon + Offsets::m_flFallbackWear, 0.01f);
+                mem.Write<int32_t>(weapon + Offsets::m_nFallbackSeed, 0);
 
                 const uint64_t   mask      = skin.bUsesOldModel + 1;
                 const uintptr_t  hudWeapon = GetHudWeapon(weapon);
