@@ -153,6 +153,33 @@ inline std::string GetWeaponModelName(const uintptr_t ent)
     return mem.ReadCUtlSymbolLarge(model + cs2_dumper::schemas::client_dll::CModelState::m_ModelName);
 }
 
+// Escreve o conjunto completo de fallbacks + identidade custom num item.
+// CRASH FIX / SKIN FIX: as skins so "pegam" quando o CS2 trata o item como
+// customizado COMPLETO: ItemIDHigh=-1 exige tambem m_OriginalOwnerXuid* = 0 e
+// m_iAccountID = steamid do jogador, senao a validacao de dono falha e o jogo
+// descarta os fallbacks (skin padrao). Antes so Paint/wear/seed eram escritos.
+inline void WriteFullFallbacks(const uintptr_t weapon, const uintptr_t item,
+                               const int32_t paint, const float wear, const int32_t seed)
+{
+    mem.Write<int32_t>(weapon + Offsets::m_nFallbackPaintKit,  paint);
+    mem.Write<int32_t>(weapon + Offsets::m_nFallbackSeed,      seed);
+    mem.Write<float>  (weapon + Offsets::m_flFallbackWear,     wear);
+    mem.Write<int32_t>(weapon + Offsets::m_nFallbackStatTrak, -1);
+    mem.Write<uint32_t>(weapon + Offsets::m_OriginalOwnerXuidLow,  0);
+    mem.Write<uint32_t>(weapon + Offsets::m_OriginalOwnerXuidLow + 4, 0);
+    // m_iAccountID do item = conta que "possui" a skin custom
+    const uintptr_t ctrl = GetLocalController();
+    if (ctrl)
+    {
+        // CBasePlayerController::m_steamID (uint64 @ 0x788) — os 32 bits baixos
+        // sao exatamente o AccountID que o item customizado deve reportar.
+        const uint32_t accountID = mem.Read<uint32_t>(
+            ctrl + cs2_dumper::schemas::client_dll::CBasePlayerController::m_steamID);
+        mem.Write<uint32_t>(item + Offsets::m_iAccountID, accountID);
+    }
+}
+
+
 void SetMeshMask(const uintptr_t ent, const uint64_t mask)
 {
     // Usa o caminho OFICIAL ate CModelState (m_CBodyComponent -> skeleton ->
@@ -239,6 +266,26 @@ void UpdateWeapons(const std::vector<uintptr_t>& weapons)
 {
     (void)weapons; // mantido por compatibilidade com main.cpp
 
+    // CRASH FIX (trocar arma fechava o jogo): RegenerateWeaponSkins NAO pode ser
+    // chamada via CreateRemoteThread comparamos apenas o prologo da entrada --
+    // a funcao real usa locks internas (materialize queue) e espera dados que só
+    // existem no thread principal do jogo. Um thread remoto sem contexto de
+    // render/tick corrompia essas estruturas -> crash na troca de arma ou ao
+    // trocar de round (que internamente regenera armas). A regeneracao "de
+    // verdade" nao e necessaria: escrever m_bAttachmentDirty/m_nUnloadedModelIndex
+    // faz o proprio C_EconEntity::UpdateAttachments do jogo recarregar o modelo
+    // no proximo tick, no thread certo.
+    for (const uintptr_t weapon : weapons)
+    {
+        if (!weapon || weapon < 0x10000) continue;
+        if (!mem.IsAllocated(weapon)) continue;
+        mem.Write<int32_t>(weapon + Offsets::m_nUnloadedModelIndex, -1);
+        mem.Write<bool>   (weapon + Offsets::m_bAttachmentDirty, true);
+    }
+    return;
+
+    // --- caminho antigo (desativado): chamada remota perigosa ---
+#if 0
     if (!Sigs::RegenerateWeaponSkins)
     {
         // O processo pode ter sido (re)iniciado desde o último scan — tenta
@@ -268,6 +315,7 @@ void UpdateWeapons(const std::vector<uintptr_t>& weapons)
     }
 
     mem.CallThread(Sigs::RegenerateWeaponSkins);
+#endif
 }
 
 //inline uintptr_t GetVdata(const uintptr_t& pWeapon)

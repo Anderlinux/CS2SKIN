@@ -501,9 +501,10 @@ int main()
                     continue;
                 }
 
-                mem.Write<uint32_t>(weapon + Offsets::m_nFallbackPaintKit, skin.Paint);
-                mem.Write<float>(weapon + Offsets::m_flFallbackWear, 0.01f);
-                mem.Write<int32_t>(weapon + Offsets::m_nFallbackSeed, 0);
+                // SKIN FIX: escreve o CONJUNTO COMPLETO de fallbacks + identidade
+                // (Xuid=0, AccountID=steamid, StatTrak=-1). Sem isso o CS2 trata o
+                // ItemIDHigh=-1 como item invalido e descarta a skin (vanilla).
+                WriteFullFallbacks(weapon, item, skin.Paint, 0.01f, 0);
                 // Marca o item como customizado DEPOIS das escritas — é isso que
                 // faz o CS2 regenerar o modelo lendo os fallbacks/atributos.
                 mem.Write<uint32_t>(item + Offsets::m_iItemIDHigh, static_cast<uint32_t>(-1));
@@ -519,10 +520,36 @@ int main()
                     ApplyLegacyMesh(hudWeapon, skin.bUsesOldModel);
 
                 econItemAttributeManager.Create(item, skin);
+
+                // Forca o jogo a recarregar o modelo da arma no proximo tick do
+                // thread principal (substitui a chamada remota de
+                // RegenerateWeaponSkins, que corrompia locks internos e fechava o
+                // jogo na troca de arma).
+                mem.Write<int32_t>(weapon + Offsets::m_nUnloadedModelIndex, -1);
+                mem.Write<bool>(weapon + Offsets::m_bAttachmentDirty, true);
                 ShouldUpdate = true;
 
                 if (SkinChangerVerboseLogs())
-                    std::cout << "[APPLY] wep=" << defIndex << " paint=" << skin.Paint << "\n";
+                    std::cout << "[APPLY] wep=" << defIndex << " paint=" << skin.Paint
+                              << " model=" << GetWeaponModelName(weapon) << "\n";
+            }
+
+            // DIAGNOSTICO: a cada ciclo forcado, mostra o estado REAL da arma em
+            // memoria. Se "paint=" aparecer 0 ou "itemid" != -1, as escritas nao
+            // pegaram; se "model=" continuar com "_vanilla", o jogo rejeitou a skin.
+            if ((ShouldUpdate || ForceUpdate) && SkinChangerVerboseLogs())
+            {
+                for (const uintptr_t weapon : weapons)
+                {
+                    const uintptr_t itemX = weapon + Offsets::m_AttributeManager + Offsets::m_Item;
+                    const uint16_t defX = mem.Read<uint16_t>(itemX + Offsets::m_iItemDefinitionIndex);
+                    std::cout << "[XRAY] def=" << defX
+                              << " paint=" << mem.Read<int32_t>(weapon + Offsets::m_nFallbackPaintKit)
+                              << " wear=" << mem.Read<float>(weapon + Offsets::m_flFallbackWear)
+                              << " itemid=" << (int32_t)mem.Read<uint32_t>(itemX + Offsets::m_iItemIDHigh)
+                              << " acct=" << mem.Read<uint32_t>(itemX + Offsets::m_iAccountID)
+                              << " model=" << GetWeaponModelName(weapon) << "\n";
+                }
             }
 
             if (ShouldUpdate || ForceUpdate)
