@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Offsets atualizados a partir do dump a2x/cs2-dumper de 2026-05-08
+// Offsets atualizados a partir do dump a2x/cs2-dumper de 2026-12-08
 // (ext/a2x/client_dll.hpp e ext/a2x/offsets.hpp).
 // Todos os valores abaixo são resolvidos diretamente do dumper — sem
 // hardcoded — para que baste trocar os arquivos do a2x a cada update do CS2.

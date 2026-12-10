@@ -115,7 +115,15 @@ static uintptr_t FindRegenBySymbols()
     }
 
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-    if (!SymInitialize(mem.hProcess, exePath.c_str(), TRUE))
+    // SymInitialize espera string ANSI; converte o caminho wide -> UTF-8.
+    std::string exePathA;
+    {
+        const int need = WideCharToMultiByte(CP_UTF8, 0, exePath.c_str(), (int)exePath.size(), nullptr, 0, nullptr, nullptr);
+        exePathA.resize(need > 0 ? need : 0);
+        if (need > 0)
+            WideCharToMultiByte(CP_UTF8, 0, exePath.c_str(), (int)exePath.size(), exePathA.data(), need, nullptr, nullptr);
+    }
+    if (!SymInitialize(mem.hProcess, exePathA.c_str(), TRUE))
     {
         std::cerr << "[SYM] SymInitialize falhou (gle=" << GetLastError() << ")\n";
         return 0;
@@ -126,16 +134,11 @@ static uintptr_t FindRegenBySymbols()
     wchar_t nameBuf[256];
     bufW.SizeOfStruct = sizeof(SYMBOL_INFOW);
     bufW.MaxNameLen   = 255;
-    bufW.Name         = nameBuf;
+    // SYMBOL_INFOW.Name e um buffer de tamanho variavel no final da struct.
+    std::memcpy(&bufW.Name, nameBuf, sizeof(nameBuf));
 
     if (SymFromNameW(mem.hProcess, L"RegenerateWeaponSkins", &bufW))
     {
-        const ULONGLONG modBase = (ULONGLONG)mem.GetModuleBase(L"cs2.exe");
-        if (!modBase)
-        {
-            MODULEINFO mi{};
-            if (SymGetModuleInfoW64(mem.hProcess, (DWORD64)mem.hProcess, &mi)) {} // best-effort
-        }
         // Address retornado pelo dbghelp é virtual no contexto do processo alvo.
         result = static_cast<uintptr_t>(bufW.Address);
 
@@ -164,7 +167,7 @@ static uintptr_t FindRegenBySymbols()
                     {
                         std::vector<wchar_t> nm(nameLen / 2 + 1, 0);
                         SIZE_T rd = 0;
-                        if (ReadProcessMemory(mem.hProcess, namePtr, nm.data(), nameLen, &rd) && rd == nameLen)
+                        if (ReadProcessMemory(mem.hProcess, reinterpret_cast<LPCVOID>(namePtr), nm.data(), nameLen, &rd) && rd == nameLen)
                         {
                             std::wstring wname(nm.data(), nm.data() + nm.size() - 1);
                             std::transform(wname.begin(), wname.end(), wname.begin(), ::towlower);

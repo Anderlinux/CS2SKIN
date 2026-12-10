@@ -19,7 +19,7 @@ void SyncSelectedKnifeIndexFromKnifeDef();
 // Logs detalhados ([APPLY] / [UPDATE]) — defina EXT_CS2_SKIN_VERBOSE=1 no ambiente para ativar.
 inline bool SkinChangerVerboseLogs()
 {
-#ifdef _WIN32
+#if defined(_MSC_VER)
     char* buf = nullptr;
     size_t sz = 0;
     if (_dupenv_s(&buf, &sz, "EXT_CS2_SKIN_VERBOSE") != 0 || !buf)
