@@ -72,10 +72,27 @@ static bool RvaToFileOffset(const std::wstring& exePath, uint64_t rva, uint64_t&
     return ok;
 }
 
-// Validação da assinatura de RegenerateWeaponSkins ANTES de patchar o byte em
-// +0x52. Se o pattern casou em outra função (falso positivo), escrever nesse
-// offset corrompe código do jogo → crash aleatório. A função real começa com
-// "sub rsp, imm8" (48 83 EC XX); qualquer outro prefixo = não patchar.
+// Validação da assinatura de RegenerateWeaponSkins ANTES de patchar o displacement.
+// CRASH FIX: este patch escrevia codigo/offsets na TEXT de client.dll. Com o dump
+// desatualizado, a LEA encontrada era um FALSO POSITIVO e a escrita corrompia o
+// fluxo da funcao real do jogo -> crash ao entrar na partida (a regeneracao roda
+// em todo round/troca de arma). Enquanto as patterns nao forem revalidadas no
+// build atual, NAO patchamos nada: as skins continuam funcionando 100% via
+// fallback attributes + atributos dinamicos instalados pelo Create().
+static bool g_regenPatchEnabled = false; // EXT_CS2_SKIN_PATCH_REGEN=1 para reativar
+
+static bool IsRegenPatchEnabled()
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        char buf[8]{};
+        cached = (GetEnvironmentVariableA("EXT_CS2_SKIN_PATCH_REGEN", buf, sizeof(buf)) > 0) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+// Validação do prologo: a funcao real comeca com "sub rsp, imm" (48 83 EC / 48 81 EC).
 static bool ValidateRegenPrologue(const uintptr_t func)
 {
     if (!func) return false;
@@ -89,6 +106,14 @@ static bool ValidateRegenPrologue(const uintptr_t func)
 
 static void PatchRegenDisplacement(const uintptr_t regenerated)
 {
+    if (!IsRegenPatchEnabled())
+    {
+        std::cout << "[PATCH] patch de displacement DESATIVADO por seguranca "
+                     "(crash fix). Skins aplicam via fallbacks. Reative com "
+                     "EXT_CS2_SKIN_PATCH_REGEN=1 somente apos revalidar as "
+                     "patterns no client.dll atual.\n";
+        return;
+    }
     if (!ValidateRegenPrologue(regenerated))
     {
         std::cerr << "AVISO: assinatura encontrou um endereco que NAO e o prologo esperado\n"
@@ -350,11 +375,17 @@ int main()
                 break;
 
             const uintptr_t localController = GetLocalController();
-            if (!localController) continue;
+            if (!localController) { Sleep(500); continue; }
 
             const uintptr_t inventoryServices = mem.Read<uintptr_t>(localController + Offsets::m_pInventoryServices);
             const uintptr_t localPlayer = GetLocalPlayer();
-            if (!localPlayer || !inventoryServices) continue;
+            // CRASH GUARD: ao entrar na partida os ponteiros ficam invalidos por
+            // alguns frames. Sem essa checagem, pWeaponServices era lido de um
+            // endereco lixo e o loop de armas iterava sobre "weaponCount" gigante
+            // vindo de memoria aleatoria — as escritas seguintes (fallbacks,
+            // ItemIDHigh, attributes) caiaem fora dos objetos do jogo -> crash.
+            if (!localPlayer || localPlayer < 0x10000 || !inventoryServices || inventoryServices < 0x10000)
+            { Sleep(500); continue; }
 
             const uint8_t lifeState = mem.Read<uint8_t>(localPlayer + cs2_dumper::schemas::client_dll::C_BaseEntity::m_lifeState);
             if (localPlayer != lastLocalPlayer || lifeState != lastLifeState)
@@ -372,7 +403,7 @@ int main()
                 ForceUpdate = true;
 
             const uintptr_t pWeaponServices = mem.Read<uintptr_t>(localPlayer + Offsets::m_pWeaponServices);
-            if (!pWeaponServices) { Sleep(500); continue; }
+            if (!pWeaponServices || pWeaponServices < 0x10000) { Sleep(500); continue; }
 
             // Troca de arma: o CS2 pode ressincronizar o item do estado de rede e
             // sobrescrever as escritas feitas na arma anterior — forca um ciclo.
@@ -390,6 +421,17 @@ int main()
             bool ShouldUpdate = false;
             const std::vector<uintptr_t> weapons = GetWeapons(localPlayer);
             if (weapons.empty()) { Sleep(200); continue; }
+
+            // CRASH GUARD: valida a lista ANTES de escrever qualquer coisa. Se os
+            // ponteiros vierem de memoria invalida (pawn em transicao ao entrar na
+            // partida), abortamos o ciclo inteiro — nenhuma escrita e feita.
+            {
+                const uintptr_t probe = weapons.front();
+                const uint16_t probeDef = mem.Read<uint16_t>(
+                    probe + Offsets::m_AttributeManager + Offsets::m_Item + Offsets::m_iItemDefinitionIndex);
+                if (probe < 0x10000 || probeDef == 0xFFFF)
+                { Sleep(500); continue; }
+            }
 
             // Reaplicção periódica — pega os casos em que o jogo resetou o estado
             // sem mudança detectável de pawn/lifeState (troca de round, compra etc.)

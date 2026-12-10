@@ -61,9 +61,24 @@ uintptr_t GetHudWeapon(const uintptr_t weapon)
 //    return weapons;
 //}
 
-static const uintptr_t pActiveHud = mem.Read<uintptr_t>(mem.ResolveRelativeAddress(mem.SigScan(L"client.dll", "48 8D 0D ? ? ? ? E8 ? ? ? ? EB ? 33 D2")) + 0x8);
-
+// CRASH FIX: pActiveHud era resolvido na inicializacao global (mesmo problema
+// do entitylist) e a pattern pode casar em endereco invalido. Agora resolvemos
+// sob demanda, com validacao; se falhar, apenas nao usamos o HUD weapon.
 inline uintptr_t GetActiveHudWeapon()
 {
-    return mem.Read<uintptr_t>(pActiveHud);
+    static uintptr_t addr = 0;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        const uintptr_t sig = mem.SigScan(L"client.dll", "48 8D 0D ? ? ? ? E8 ? ? ? ? EB ? 33 D2");
+        if (sig)
+        {
+            const uintptr_t resolved = mem.ResolveRelativeAddress(sig);
+            if (resolved > 0x10000 && resolved < 0x7FFFFFFFFFFFULL)
+                addr = mem.Read<uintptr_t>(resolved + 0x8);
+        }
+    }
+    if (!addr || addr < 0x10000 || addr > 0x7FFFFFFFFFFFULL) return 0;
+    return mem.Read<uintptr_t>(addr);
 }
