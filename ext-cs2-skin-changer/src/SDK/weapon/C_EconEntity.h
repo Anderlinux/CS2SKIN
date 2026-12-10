@@ -2,6 +2,7 @@
 #include "../ext/mem.h"
 
 #include "../../../ext/sigs.h"
+bool SkinChangerVerboseLogs();
 
 #include "../CEconItemAttributeManager.h"
 #include "../entity/C_CS2HudModelArms.h"
@@ -101,29 +102,143 @@ SkinInfo_t GetSkin(const uintptr_t item)
 }
 
 
+// Helper: resolve o CModelState da entidade e grava m_MeshGroupMask (e o dirty
+// mask interno, se o ponteiro existir). Em CS2 moderno o jogo reescreve
+// m_MeshGroupMask a partir de CDirtyModelInfo a cada frame — por isso também
+// gravamos em (m_pDirtyModelData + 0x10), que é o caminho "persistente".
+// Se o hardcoded m_pDirtyModelData estiver desatualizado, a escrita do dirty
+// mask simplesmente não acontece (ponteiros inválidos são ignorados) e o mesh
+// mask ainda é aplicado via fallback.
+inline void WriteMeshMaskToModel(const uintptr_t model, const uint64_t mask)
+{
+    // CRASH FIX: m_pDirtyModelData era um offset HARDCODED (0xD8) de um dump
+    // antigo. No build atual esse deslocamento nao e mais ponteiro — a escrita
+    // seguia para enderecos aleatorios dentro do heap do CS2 e corrompia
+    // memoria do jogo (crash ao entrar na partida). Removida; apenas o campo
+    // oficial do dumper (CModelState::m_MeshGroupMask) e escrito agora.
+    mem.Write<uint64_t>(model + Offsets::m_MeshGroupMask, mask);
+}
+
+// Caminho oficial ate CModelState (a2x/cs2-dumper 2026-12-08):
+//   entity -> m_CBodyComponent (CBodyComponentSkeletonInstance*)
+//          -> +0x80 m_skeletonInstance (CSkeletonInstance, campo embutido)
+//          -> +0x140 m_modelState (CModelState)
+// CRASH FIX: o caminho antigo usava m_pGameSceneNode + m_modelState com offsets
+// do dump de MAIO/2026 (node 0x330 / modelState 0x150). alem de errado
+// estruturalmente, os valores estavam desatualizados — a soma caia fora do
+// objeto CModelState e WriteProcessMemory corrompia o heap do jogo (crash ao
+// entrar na partida). Usamos agora SOMENTE os valores do dump novo, resolvidos
+// direto dos headers do dumper.
+inline uintptr_t GetModelStateAddress(const uintptr_t ent)
+{
+    if (!ent || ent < 0x10000 || ent > 0x7FFFFFFFFFFFULL) return 0;
+    const uintptr_t body = mem.Read<uintptr_t>(
+        ent + cs2_dumper::schemas::client_dll::C_BaseEntity::m_CBodyComponent);
+    if (!body || body < 0x10000 || body > 0x7FFFFFFFFFFFULL) return 0;
+    // Valida que m_CBodyComponent realmente aponta para memoria commitada
+    // no processo alvo antes de devolver o endereco derivado.
+    if (!mem.IsAllocated(body)) return 0;
+    return body + cs2_dumper::schemas::client_dll::CBodyComponentSkeletonInstance::m_skeletonInstance
+               + cs2_dumper::schemas::client_dll::CSkeletonInstance::m_modelState;
+}
+
+// Verificação pós-regeneração: confirma se o jogo REALMENTE trocou o modelo da
+// arma para o da skin selecionada. Quando uma paint kit não existe para aquela
+// arma no build atual do jogo, o CS2 cai silenciosamente no modelo vanilla —
+// é exatamente o sintoma "clico na skin e continua a skin padrão". Este log
+// mostra qual modelo está montado agora em cada arma.
+inline std::string GetWeaponModelName(const uintptr_t ent)
+{
+    const uintptr_t model = GetModelStateAddress(ent);
+    if (!model) return "<no-model>";
+    return mem.ReadCUtlSymbolLarge(model + cs2_dumper::schemas::client_dll::CModelState::m_ModelName);
+}
+
+// Escreve o conjunto completo de fallbacks + identidade custom num item.
+// CRASH FIX / SKIN FIX: as skins so "pegam" quando o CS2 trata o item como
+// customizado COMPLETO: ItemIDHigh=-1 exige tambem m_OriginalOwnerXuid* = 0 e
+// m_iAccountID = steamid do jogador, senao a validacao de dono falha e o jogo
+// descarta os fallbacks (skin padrao). Antes so Paint/wear/seed eram escritos.
+inline void WriteFullFallbacks(const uintptr_t weapon, const uintptr_t item,
+                               const int32_t paint, const float wear, const int32_t seed)
+{
+    mem.Write<int32_t>(weapon + Offsets::m_nFallbackPaintKit,  paint);
+    mem.Write<int32_t>(weapon + Offsets::m_nFallbackSeed,      seed);
+    mem.Write<float>  (weapon + Offsets::m_flFallbackWear,     wear);
+    mem.Write<int32_t>(weapon + Offsets::m_nFallbackStatTrak, -1);
+    mem.Write<uint32_t>(weapon + Offsets::m_OriginalOwnerXuidLow,  0);
+    mem.Write<uint32_t>(weapon + Offsets::m_OriginalOwnerXuidLow + 4, 0);
+    // m_iAccountID do item = conta que "possui" a skin custom
+    const uintptr_t ctrl = GetLocalController();
+    if (ctrl)
+    {
+        // CBasePlayerController::m_steamID (uint64 @ 0x788) — os 32 bits baixos
+        // sao exatamente o AccountID que o item customizado deve reportar.
+        const uint32_t accountID = mem.Read<uint32_t>(
+            ctrl + cs2_dumper::schemas::client_dll::CBasePlayerController::m_steamID);
+        mem.Write<uint32_t>(item + Offsets::m_iAccountID, accountID);
+    }
+}
+
+
 void SetMeshMask(const uintptr_t ent, const uint64_t mask)
 {
-    if (!ent) return;
-    const uintptr_t node = mem.Read<uintptr_t>(ent + Offsets::m_pGameSceneNode);
-    if (!node || node < 0x10000) return;
+    // Usa o caminho OFICIAL ate CModelState (m_CBodyComponent -> skeleton ->
+    // modelState). O antigo "node + m_modelState" escrevia fora do objeto.
+    const uintptr_t model = GetModelStateAddress(ent);
+    if (!model) return;
 
-    const uintptr_t model = node + Offsets::m_modelState;
-
-    const uintptr_t dirtyAttributes = mem.Read<uintptr_t>(model + Offsets::m_pDirtyModelData);
-    if (dirtyAttributes && dirtyAttributes > 0x10000)
-        mem.Write<uint64_t>(dirtyAttributes + Offsets::m_DrityMeshGroupMask, mask);
-
-    // Máximo 3 tentativas — evita loop infinito quando entidade é destruída no lobby
+    // BUGFIX: antes havia um loop `for (int i = 0; i < 700; i++)` escrevendo o
+    // MESMO endereço 700 vezes por tentativa, com Sleep(5) entre tentativas.
+    // Isso bloqueava o loop principal por ~15ms POR ARMA (e mais ~15ms para a
+    // arma HUD) e não aumentava a chance de sucesso — a primeira escrita já
+    // vale. Agora fazemos poucas escritas idempotentes sem travar o tick.
     for (int attempt = 0; attempt < 3; attempt++)
     {
-        for (int i = 0; i < 700; i++)
-            mem.Write<uint64_t>(model + Offsets::m_MeshGroupMask, mask);
-
-        Sleep(5);
+        WriteMeshMaskToModel(model, mask);
 
         if (mem.Read<uint64_t>(model + Offsets::m_MeshGroupMask) == mask)
             break;
     }
+}
+
+// Esconde/apresenta o mesh alternativo de skins "legacy" (modelos antigos).
+// A máscara correta NÃO é (bUsesOldModel + 1): o bit 0 é sempre o corpo base
+// do modelo (escondê-lo deixa a arma INVISÍVEL). A máscara válida é
+// "todos os grupos visíveis, exceto exatamente UM grupo custom alternativo".
+// Estratégia: lemos a máscara atual do jogo (que já mantém todos os grupos
+// padrão ativos) e alternamos um único bit custom (>= 3):
+//   - skin legacy : garante que o bit custom está LIGADO (mesh antigo visível)
+//   - skin normal : garante que o bit custom está DESLIGADO (mesh novo visível)
+// O bit escolhido é o menor grupo custom acima do corpo base; se nenhum for
+// detectável, caímos para o bit 3 (comportamento consistente entre ciclos).
+inline void ApplyLegacyMesh(const uintptr_t ent, const bool useLegacy)
+{
+    if (!ent) return;
+    // CRASH FIX: usava m_pGameSceneNode + m_modelState (caminho errado — escrevia
+    // fora do CModelState). Agora usa GetModelStateAddress (m_CBodyComponent ->
+    // m_skeletonInstance -> m_modelState), o caminho oficial do dumper.
+    const uintptr_t model = GetModelStateAddress(ent);
+    if (!model) return; // modelo ainda não carregado — nada a fazer
+    const uint64_t current = mem.Read<uint64_t>(model + Offsets::m_MeshGroupMask);
+    if (!current) return; // modelo ainda não carregado — nada a fazer
+
+    // Encontra o menor bit custom plausível (ignora o corpo base, bit 0).
+    uint64_t customBit = 0;
+    for (int b = 1; b < 64; ++b)
+    {
+        if (!(current & (1ull << b)))
+        {
+            customBit = (1ull << b);
+            break;
+        }
+    }
+    if (!customBit)
+        customBit = (1ull << 3); // fallback determinístico
+
+    const uint64_t mask = useLegacy ? (current | customBit)
+                                    : (current & ~customBit);
+    WriteMeshMaskToModel(model, mask);
 }
 
 void UpdateHud(const uintptr_t weapon, const uint32_t delay = 200)
@@ -137,28 +252,92 @@ void UpdateHud(const uintptr_t weapon, const uint32_t delay = 200)
     mem.Write<uint32_t>(Identity + Offsets::m_flags, NULL);
 }
 
-void UpdateWeapons(const std::vector<uintptr_t> weapons)
+// Dispara CCSPlayer_InventoryServices::RegenerateWeaponSkins no processo do
+// jogo via CreateRemoteThread (sem argumento). Retorna true se chamou.
+inline bool TriggerWeaponRegeneration()
 {
-    mem.CallThread(Sigs::RegenerateWeaponSkins);
+    static ULONGLONG lastCall = 0;
+    constexpr ULONGLONG kMinIntervalMs = 2000;
 
-    // Clean up fallback paint kits — but skip knives so their skin persists
-    for (const uintptr_t& weapon : weapons)
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastCall < kMinIntervalMs)
+        return false;
+
+    uintptr_t fn = Sigs::RegenerateWeaponSkins;
+    if (!fn)
+        fn = Sigs::FindRegenerateWeaponSkins();
+    if (!fn)
+        return false;
+    const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = fn;
+
+    // Revalida o prólogo no momento da chamada: se o CS2 atualizou desde a
+    // conexão, o endereço antigo aponta para lixo — abortar aqui é melhor
+    // que crashar o jogo.
+    if (!Sigs::HasValidPrologue(fn))
     {
-        const uintptr_t item = weapon + Offsets::m_AttributeManager + Offsets::m_Item;
-        const uint16_t defIndex = mem.Read<uint16_t>(item + Offsets::m_iItemDefinitionIndex);
-
-        // Don't wipe the knife's paint kit — it was set intentionally
-        const bool isKnife = (defIndex == 42 || defIndex == 59 ||
-                               (defIndex >= 500 && defIndex <= 526));
-        if (isKnife) continue;
-
-        if (mem.Read<uint32_t>(weapon + Offsets::m_nFallbackPaintKit) == -1)
-            continue;
-
-        mem.Write<uint32_t>(weapon + Offsets::m_nFallbackPaintKit, -1);
-
-        econItemAttributeManager.Remove(item);
+        std::cerr << "[REGEN] prologo invalido em 0x" << std::hex << fn << std::dec
+                  << " - regeneracao ignorada (reabra o tool apos update do jogo)\n";
+        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
+        return false;
     }
+
+    // Valida que o endereço pertence a um módulo executável do jogo
+    // (cs2.exe ou client.dll). Enderecos stale apos update do jogo caem aqui.
+    const uintptr_t clientBase = mem.GetModuleBase(L"client.dll");
+    const uintptr_t cs2Base = Sigs::FindTargetModuleBase(L"cs2.exe");
+    const bool inClient = clientBase && fn >= clientBase && fn <= clientBase + 0x8000000ULL;
+    const bool inCs2    = cs2Base     && fn >= cs2Base     && fn <= cs2Base     + 0x1000000ULL;
+    if (!inClient && !inCs2)
+    {
+        std::cerr << "[REGEN] endereco 0x" << std::hex << fn << std::dec
+                  << " fora dos modulos do jogo (stale?) - regeneracao ignorada\n";
+        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
+        return false;
+    }
+
+    lastCall = now;
+    mem.CallThread(fn, nullptr);
+    if (SkinChangerVerboseLogs())
+        std::cout << "[REGEN] RegenerateWeaponSkins() disparada @ 0x"
+                  << std::hex << fn << std::dec << "\n";
+    return true;
+}
+
+// ============================================================================
+// UpdateWeapons — dispara a REGENERAÇÃO REAL dos modelos no CS2.
+//
+// POR QUE AS SKINS NÃO APARECIAM ANTES:
+//   Escrever fallbacks + atributos + m_iItemIDHigh=-1 marca o item como
+//   customizado, mas quem lê esses dados e troca o mesh/modelo é a função
+//   interna do jogo CCSPlayer_InventoryServices::RegenerateWeaponSkins().
+//   As flagzinhas m_bAttachmentDirty / m_nUnloadedModelIndex NÃO fazem o
+//   viewmodel recarregar a skin — sem chamar a regeneração, a arma continua
+//   renderizando o modelo vanilla para sempre (exatamente o sintoma relatado:
+//   "seleciona no menu, mostra no painel, mas no jogo fica a skin padrão").
+//
+// POR QUE É SEGURO AGORA (crash anterior resolvido):
+//   1. O endereço vem de FindRegenBySymbols() — símbolo público "Regenerate-
+//      WeaponSkins" exportado pelo cs2.exe, traduzido para client.dll e
+//      validado pelo prólogo real (sub rsp,...) — não é mais falso positivo
+//      de sigscan cega em função errada.
+//   2. A thread remota roda SEM argumento, i.e. no modo "regen tudo do
+//      local", que é o mesmo caminho invocado pelo console do próprio jogo
+//      (cc_reloaditems). Não escrevemos em código nem tocamos locks externos.
+//   3. Rate-limit de 2s por chamada + cooldown pós-troca-de-arma imposto pelo
+//      loop principal — elimina a corrida que derrubava o jogo ao trocar arma
+//      rapidamente (regeneração disparada enquanto o loadout ainda muda).
+void UpdateWeapons(const std::vector<uintptr_t>& weapons)
+{
+    // Flags baratas por arma (reforço de hidratação de anexos).
+    for (const uintptr_t weapon : weapons)
+    {
+        if (!weapon || weapon < 0x10000) continue;
+        if (!mem.IsAllocated(weapon)) continue;
+        mem.Write<int32_t>(weapon + Offsets::m_nUnloadedModelIndex, -1);
+        mem.Write<bool>   (weapon + Offsets::m_bAttachmentDirty, true);
+    }
+
+    TriggerWeaponRegeneration();
 }
 
 //inline uintptr_t GetVdata(const uintptr_t& pWeapon)

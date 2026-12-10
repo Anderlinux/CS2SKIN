@@ -85,99 +85,366 @@ void SyncSelectedKnifeSkinIndexFromCurrentKnife()
     }
 }
 
-// Ordered list of weapons for the sidebar selector
-static const std::vector<std::pair<std::string, WeaponsEnum>> WeaponList = {
-    // Rifles
-    {"AK-47",       WeaponsEnum::Ak47},
-    {"M4A4",        WeaponsEnum::M4A4},
-    {"M4A1-S",      WeaponsEnum::M4A1Silencer},
-    {"AWP",         WeaponsEnum::Awp},
-    {"AUG",         WeaponsEnum::Aug},
-    {"SG 553",      WeaponsEnum::Sg556},
-    {"FAMAS",       WeaponsEnum::Famas},
-    {"Galil AR",    WeaponsEnum::Galil},
-    {"SSG 08",      WeaponsEnum::Ssg08},
-    {"SCAR-20",     WeaponsEnum::Scar20},
-    {"G3SG1",       WeaponsEnum::G3Sg1},
-    // Pistols
-    {"Desert Eagle",WeaponsEnum::Deagle},
-    {"USP-S",       WeaponsEnum::UspS},
-    {"Glock-18",    WeaponsEnum::Glock},
-    {"P2000",       WeaponsEnum::P200},
-    {"P250",        WeaponsEnum::p250},
-    {"Five-SeveN",  WeaponsEnum::FiveSeven},
-    {"Tec-9",       WeaponsEnum::Tec9},
-    {"CZ75-Auto",   WeaponsEnum::Cz65A},
-    {"R8 Revolver", WeaponsEnum::Revolver},
-    {"Dual Berettas",WeaponsEnum::Elite},
-    // SMGs
-    {"MP9",         WeaponsEnum::Mp9},
-    {"MAC-10",      WeaponsEnum::Mac10},
-    {"MP7",         WeaponsEnum::Mp7},
-    {"MP5-SD",      WeaponsEnum::Mp5SD},
-    {"P90",         WeaponsEnum::P90},
-    {"PP-Bizon",    WeaponsEnum::Bizon},
-    {"UMP-45",      WeaponsEnum::Ump45},
-    // Heavy
-    {"Nova",        WeaponsEnum::Nova},
-    {"XM1014",      WeaponsEnum::Xm1014},
-    {"MAG-7",       WeaponsEnum::Mag7},
-    {"Sawed-Off",   WeaponsEnum::Sawedoof},
-    {"M249",        WeaponsEnum::M249},
-    {"Negev",       WeaponsEnum::Negev},
+// ═══════════════════════════════════════════════════════════════════════════
+// Lista COMPLETA de armas (todas as categorias, incluindo Zeus / Knife Classic)
+// ═══════════════════════════════════════════════════════════════════════════
+struct WeaponEntry {
+    const char* name;
+    WeaponsEnum def;
+    const char* category;
 };
+
+static const std::vector<WeaponEntry> WeaponList = {
+    // Rifles
+    {"AK-47",         WeaponsEnum::Ak47,          "Rifles"},
+    {"M4A4",          WeaponsEnum::M4A4,          "Rifles"},
+    {"M4A1-S",        WeaponsEnum::M4A1Silencer,  "Rifles"},
+    {"AWP",           WeaponsEnum::Awp,           "Rifles"},
+    {"AUG",           WeaponsEnum::Aug,           "Rifles"},
+    {"SG 553",        WeaponsEnum::Sg556,         "Rifles"},
+    {"FAMAS",         WeaponsEnum::Famas,         "Rifles"},
+    {"Galil AR",      WeaponsEnum::Galil,         "Rifles"},
+    {"SSG 08",        WeaponsEnum::Ssg08,         "Rifles"},
+    {"SCAR-20",       WeaponsEnum::Scar20,        "Rifles"},
+    {"G3SG1",         WeaponsEnum::G3Sg1,         "Rifles"},
+    // Pistols
+    {"Desert Eagle",  WeaponsEnum::Deagle,        "Pistols"},
+    {"USP-S",         WeaponsEnum::UspS,          "Pistols"},
+    {"Glock-18",      WeaponsEnum::Glock,         "Pistols"},
+    {"P2000",         WeaponsEnum::P200,          "Pistols"},
+    {"P250",          WeaponsEnum::p250,          "Pistols"},
+    {"Five-SeveN",    WeaponsEnum::FiveSeven,     "Pistols"},
+    {"Tec-9",         WeaponsEnum::Tec9,          "Pistols"},
+    {"CZ75-Auto",     WeaponsEnum::Cz65A,         "Pistols"},
+    {"Dual Berettas", WeaponsEnum::Elite,         "Pistols"},
+    {"R8 Revolver",   WeaponsEnum::Revolver,      "Pistols"},
+    // SMGs
+    {"MP9",           WeaponsEnum::Mp9,           "SMGs"},
+    {"MAC-10",        WeaponsEnum::Mac10,         "SMGs"},
+    {"MP7",           WeaponsEnum::Mp7,           "SMGs"},
+    {"MP5-SD",        WeaponsEnum::Mp5SD,         "SMGs"},
+    {"P90",           WeaponsEnum::P90,           "SMGs"},
+    {"PP-Bizon",      WeaponsEnum::Bizon,         "SMGs"},
+    {"UMP-45",        WeaponsEnum::Ump45,         "SMGs"},
+    // Heavy
+    {"Nova",          WeaponsEnum::Nova,          "Heavy"},
+    {"XM1014",        WeaponsEnum::Xm1014,        "Heavy"},
+    {"MAG-7",         WeaponsEnum::Mag7,          "Heavy"},
+    {"Sawed-Off",     WeaponsEnum::Sawedoof,      "Heavy"},
+    {"M249",          WeaponsEnum::M249,          "Heavy"},
+    {"Negev",         WeaponsEnum::Negev,         "Heavy"},
+    // Gadgets / Melee
+    {"Zeus x27",      WeaponsEnum::Zeus,          "Gadgets"},
+    {"Knife (CT/T)",  WeaponsEnum::CtKnife,       "Melee"},
+};
+
 static int selectedWeaponListIdx = 0;
 
-void RenderWeaponTab(float x, float y, float w, float h)
-{
-    // displayDef: arma ativa na mão (em partida) OU AK-47 como fallback
-    WeaponsEnum displayDef = (CurrentWeaponDef != WeaponsEnum::none)
-        ? CurrentWeaponDef
-        : WeaponsEnum::Ak47;
+// Navegação entre abas: a aba Home pode forçar a troca para Weapons com uma
+// arma específica pré-selecionada (clique num card de arma).
+static int pendingTab = -1;
+static WeaponsEnum forceWeaponOverride = WeaponsEnum::none;
 
-    // Find weapon name for display
-    std::string activeWeaponName = "Unknown";
-    for (const auto& wep : WeaponList) {
-        if (wep.second == displayDef) {
-            activeWeaponName = wep.first;
-            break;
-        }
+// Forward declaration — RenderWeaponTab delega facas para cá.
+void RenderKnifeTab(float x, float y, float w, float h);
+
+// Nome amigável de uma WeaponsEnum (para a aba Home / cards de status)
+static std::string GetWeaponDisplayName(WeaponsEnum def)
+{
+    for (const auto& wep : WeaponList)
+        if (wep.def == def) return wep.name;
+    auto it = KnifeNames.find(static_cast<uint16_t>(def));
+    if (it != KnifeNames.end()) return it->second;
+    return "Weapon #" + std::to_string((int)def);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ABA PRINCIPAL (Home): mostra TODAS as armas com a skin selecionada nelas,
+// mais um card destaque da arma atual (ativa na mão).
+// ═══════════════════════════════════════════════════════════════════════════
+static void DrawStatusCard(const float cx, const float cy, const float cw, const float ch,
+                           const std::string& title, const std::string& subtitle,
+                           const std::string& imageUrl, const int rarity,
+                           const bool online)
+{
+    SC_GUI::DrawFilledRoundedRect(cx, cy, cw, ch, 10, SC_GUI::currentTheme.contentBg);
+
+    // Faixa de raridade no topo
+    static const Color rarityColors[] = {
+        Color(255, 176, 198, 245), // Consumer
+        Color(255, 104, 163, 250), // Industrial
+        Color(255, 83, 102, 230),  // Mil-Spec
+        Color(255, 135, 79, 240),  // Restricted
+        Color(255, 175, 58, 240),  // Classified
+        Color(255, 100, 20, 200),  // Covert
+        Color(255, 255, 136, 0),   // Contraband/Knife gold
+    };
+    const Color rc = rarityColors[(rarity >= 1 && rarity <= 7) ? (rarity - 1) : 2];
+    SC_GUI::DrawFilledRoundedRect(cx, cy, cw, 4, 2, rc);
+
+    // Imagem da skin (se houver) centralizada no topo do card
+    constexpr float imgH = 110.0f;
+    Gdiplus::Image* img = nullptr;
+    if (!imageUrl.empty())
+        img = SC_GUI::TextureCache.Get(title, imageUrl, configManager->diskCacheEnabled);
+
+    if (img) {
+        const float iw = (float)img->GetWidth(), ih = (float)img->GetHeight();
+        float maxW = cw - 24, maxH = imgH - 16;
+        float ratio = (std::min)(maxW / iw, maxH / ih);
+        if (ratio > 1.0f) ratio = 1.0f;
+        const float dw = iw * ratio, dh = ih * ratio;
+        SC_GUI::gfx->DrawImage(img,
+            (INT)(cx + (cw - dw) / 2), (INT)(cy + 12 + (maxH - dh) / 2),
+            (INT)dw, (INT)dh);
+    } else {
+        SC_GUI::DrawStringA("?", cx + cw / 2, cy + 12 + imgH / 2 - 14,
+            SC_GUI::currentTheme.textDim, SC_GUI::titleFont, true);
     }
 
-    float gridX = x;
+    // Textos
+    SC_GUI::DrawStringA(title,    cx + 14, cy + imgH + 18, SC_GUI::currentTheme.text,    SC_GUI::mainFont, false);
+    SC_GUI::DrawStringA(subtitle, cx + 14, cy + imgH + 40, rc,                            SC_GUI::mainFont, false);
+
+    // Indicador de status (aplicado / aguardando)
+    const Color dotCol = online ? Color(255, 90, 220, 110) : Color(255, 230, 170, 60);
+    SC_GUI::DrawFilledRoundedRect(cx + cw - 22, cy + 14, 10, 10, 5, dotCol);
+    SC_GUI::DrawStringA(online ? "active" : "pending", cx + cw - 16, cy + 30,
+        SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+}
+
+void RenderHomeTab(float x, float y, float w, float h)
+{
+    float curY = y + 16;
+
+    SC_GUI::DrawStringA("Principal", x + 20, curY, SC_GUI::currentTheme.text, SC_GUI::titleFont, false);
+    curY += 40;
+
+    const bool hasActive = (CurrentWeaponDef != WeaponsEnum::none);
+
+    // ── Card destaque: arma atual em mãos + skin selecionada nela ──────────
+    {
+        const float cardW = w - 40;
+        const float cardH = 150;
+        SC_GUI::DrawFilledRoundedRect(x + 20, curY, cardW, cardH, 10, SC_GUI::currentTheme.sidebarBg);
+        SC_GUI::DrawStrokeRoundedRect(x + 20, curY, cardW, cardH, 10, SC_GUI::currentTheme.border, 1.0f);
+
+        if (hasActive) {
+            const SkinInfo_t sel = skinManager->GetSkin(CurrentWeaponDef);
+            const std::string wname = GetWeaponDisplayName(CurrentWeaponDef);
+
+            SC_GUI::DrawStringA("Arma atual", x + 36, curY + 14, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+            SC_GUI::DrawStringA(wname,        x + 36, curY + 36, SC_GUI::currentTheme.text,     SC_GUI::titleFont, false);
+
+            const bool hasSkin = (sel.Paint != 0);
+            SC_GUI::DrawStringA(hasSkin ? ("Skin: " + sel.name) : "Skin: Padrao (Vanilla)",
+                x + 36, curY + 78, hasSkin ? SC_GUI::currentTheme.accent : SC_GUI::currentTheme.textDim,
+                SC_GUI::mainFont, false);
+
+            // Mini-preview da imagem da skin selecionada
+            if (hasSkin && !sel.image_url.empty()) {
+                if (Gdiplus::Image* img = SC_GUI::TextureCache.Get(sel.name, sel.image_url, configManager->diskCacheEnabled)) {
+                    const float iw = (float)img->GetWidth(), ih = (float)img->GetHeight();
+                    float ratio = (std::min)((cardW * 0.35f) / iw, (cardH - 30) / ih);
+                    if (ratio > 1.0f) ratio = 1.0f;
+                    const float dw = iw * ratio, dh = ih * ratio;
+                    SC_GUI::gfx->DrawImage(img,
+                        (INT)(x + 20 + cardW - dw - 20), (INT)(curY + (cardH - dh) / 2),
+                        (INT)dw, (INT)dh);
+                }
+            }
+        } else {
+            SC_GUI::DrawStringA("Nenhuma arma em maos", x + 36, curY + 36,
+                SC_GUI::currentTheme.text, SC_GUI::titleFont, false);
+            SC_GUI::DrawStringA("Entre em partida e pegue uma arma - as skins ja selecionadas\nserao aplicadas automaticamente.",
+                x + 36, curY + 80, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+        }
+        curY += cardH + 16;
+    }
+
+    // ── Status geral do skin changer ───────────────────────────────────────
+    {
+        int appliedCount = 0;
+        for (const auto& s : skinManager->Skins)
+            if (s.Paint != 0) appliedCount++;
+
+        std::string status = "Skins selecionadas: " + std::to_string(appliedCount) +
+                             "   |   Banco de skins: " + (skindb->IsReady() ? "carregado" : "carregando...") +
+                             "   |   INSERT abre/fecha o menu";
+        SC_GUI::DrawStringA(status, x + 20, curY + 6, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+        curY += 34;
+    }
+
+    // ── Grade: TODAS as armas com a skin selecionada em cada uma ───────────
+    SC_GUI::DrawStringA("Todas as armas - skin selecionada", x + 20, curY + 4,
+        SC_GUI::currentTheme.text, SC_GUI::mainFont, false);
+    curY += 30;
+
+    const float cardW = 178, cardH = 190, gap = 12;
+    int cols = (int)((w - 40) / (cardW + gap));
+    if (cols < 1) cols = 1;
+
+    static float homeScroll = 0.0f;
+    const float viewY = curY;
+    const float viewH = (y + h) - viewY - 10;
+    const int n = (int)WeaponList.size();
+    const float contentH = ((n + cols - 1) / cols) * (cardH + gap);
+
+    if (SC_GUI::Input.mousePos.x >= x && SC_GUI::Input.mousePos.x <= x + w &&
+        SC_GUI::Input.mousePos.y >= viewY && SC_GUI::Input.mousePos.y <= viewY + viewH) {
+        homeScroll += SC_GUI::Input.scrollDelta * 0.5f;
+    }
+    if (homeScroll > 0) homeScroll = 0;
+    float minScroll = -(contentH - viewH + gap);
+    if (minScroll > 0) minScroll = 0;
+    if (homeScroll < minScroll) homeScroll = minScroll;
+
+    SC_GUI::SetClip(x, viewY, w, viewH);
+    for (int i = 0; i < n; i++) {
+        const float cx = x + 20 + (i % cols) * (cardW + gap);
+        const float cy = viewY + homeScroll + (i / cols) * (cardH + gap);
+        if (cy + cardH < viewY || cy > viewY + viewH) continue;
+
+        const WeaponsEnum def = WeaponList[i].def;
+        const SkinInfo_t sel = skinManager->GetSkin(def);
+        const bool hasSkin = (sel.Paint != 0);
+
+        DrawStatusCard(cx, cy, cardW, cardH,
+            WeaponList[i].name,
+            hasSkin ? sel.name : "Padrao (Vanilla)",
+            hasSkin ? sel.image_url : "",
+            hasSkin ? sel.rarity : 0,
+            hasSkin);
+
+        // Clique no card -> pula direto para a grade de skins dessa arma
+        const bool hovered = (SC_GUI::Input.mousePos.x >= cx && SC_GUI::Input.mousePos.x <= cx + cardW &&
+                              SC_GUI::Input.mousePos.y >= cy && SC_GUI::Input.mousePos.y <= cy + cardH);
+        if (hovered && SC_GUI::Input.leftClicked) {
+            selectedWeaponListIdx = i;
+            pendingTab = 0;          // força a aba Weapons no proximo frame
+            forceWeaponOverride = def;
+        }
+    }
+    SC_GUI::ResetClip();
+
+    if (contentH > viewH) {
+        float ratio = viewH / contentH;
+        float barH = viewH * ratio;
+        float barY = viewY + (-homeScroll / contentH) * viewH;
+        SC_GUI::DrawRoundedRect(x + w - 8, barY, 4, barH, 2, Color(255, 100, 100, 100));
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ABA WEAPONS: seletor de arma (sidebar interna) + grade de skins clicável.
+// A seleção é SEMPRE gravada para a arma EXIBIDA no grid (bugfix: antes o
+// clique usava a arma em mãos, o que gravava a skin na arma errada quando o
+// usuário navegava por outra arma no menu).
+// ═══════════════════════════════════════════════════════════════════════════
+void RenderWeaponTab(float x, float y, float w, float h)
+{
+    float listW = 170.0f;
+    float gridX = x + listW;
     float gridY = y;
-    float gridW = w;
+    float gridW = w - listW;
     float gridH = h;
 
-    std::string headerLabel = "Active: " + activeWeaponName;
-    if (CurrentWeaponDef == WeaponsEnum::none)
-        headerLabel = activeWeaponName + "  (not in-game)";
-    SC_GUI::DrawStringA(headerLabel, gridX + 10, gridY + 18,
-        SC_GUI::currentTheme.text, SC_GUI::titleFont, false);
+    // ── Sidebar interna: lista completa de armas ──────────────────────────
+    static float listScroll = 0.0f;
+    const float itemH = 34.0f;
+    const float listContentH = (int)WeaponList.size() * itemH;
 
-    // Aviso quando não está em partida — skins não podem ser salvas sem arma detectada
+    if (SC_GUI::Input.mousePos.x >= x && SC_GUI::Input.mousePos.x <= x + listW &&
+        SC_GUI::Input.mousePos.y >= y && SC_GUI::Input.mousePos.y <= y + h) {
+        listScroll += SC_GUI::Input.scrollDelta * 0.3f;
+    }
+    if (listScroll > 0) listScroll = 0;
+    if (listScroll < -(listContentH - h)) listScroll = -(listContentH - h);
+    if (listContentH < h) listScroll = 0;
+
+    SC_GUI::SetClip(x, y, listW, h);
+    const char* lastCategory = "";
+    for (int i = 0; i < (int)WeaponList.size(); i++) {
+        const float iy = y + 8 + listScroll + i * itemH;
+        if (iy + itemH < y || iy > y + h) continue;
+
+        // Cabeçalho de categoria (desenhado acima do primeiro item do grupo)
+        if (strcmp(lastCategory, WeaponList[i].category) != 0) {
+            lastCategory = WeaponList[i].category;
+            SC_GUI::DrawStringA(WeaponList[i].category, x + 10, iy - 4,
+                SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+        }
+
+        bool active = (selectedWeaponListIdx == i);
+        if (SC_GUI::Button("wlist_" + std::to_string(i), WeaponList[i].name,
+                           x + 6, iy, listW - 12, itemH - 4, active)) {
+            selectedWeaponListIdx = i;
+        }
+    }
+    SC_GUI::ResetClip();
+    SC_GUI::DrawRect(x + listW - 1, y, 1, h, SC_GUI::currentTheme.separator);
+
+    // ── Arma exibida no grid ───────────────────────────────────────────────
+    WeaponsEnum displayDef = WeaponList[selectedWeaponListIdx].def;
+    if (forceWeaponOverride != WeaponsEnum::none) {
+        displayDef = forceWeaponOverride;
+        // sincroniza o indice da sidebar com a arma escolhida na Home
+        for (int i = 0; i < (int)WeaponList.size(); i++)
+            if (WeaponList[i].def == displayDef) { selectedWeaponListIdx = i; break; }
+        forceWeaponOverride = WeaponsEnum::none; // consome o override
+    }
+
+    // Highlight automático: quando o jogador pega uma arma listada, o grid
+    // segue a arma em mãos (sem sobrescrever navegação manual fora de partida)
+    static WeaponsEnum lastAutoFollow = WeaponsEnum::none;
+    if (CurrentWeaponDef != WeaponsEnum::none && CurrentWeaponDef != lastAutoFollow) {
+        lastAutoFollow = CurrentWeaponDef;
+        for (int i = 0; i < (int)WeaponList.size(); i++) {
+            if (WeaponList[i].def == CurrentWeaponDef) {
+                selectedWeaponListIdx = i;
+                displayDef = CurrentWeaponDef;
+                break;
+            }
+        }
+    }
     if (CurrentWeaponDef == WeaponsEnum::none)
-        SC_GUI::DrawStringA("Pegue uma arma para selecionar skin",
-            gridX + 10, gridY + 40, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+        lastAutoFollow = WeaponsEnum::none;
+
+    // Se a arma exibida é uma faca, delega para a aba de facas (que possui o
+    // ciclo de aplicação próprio) em vez de mostrar grade vazia.
+    if (displayDef == WeaponsEnum::CtKnife || displayDef == WeaponsEnum::Tknife) {
+        SC_GUI::DrawStringA("Facas: use a aba Knives", gridX + 14, gridY + 18,
+            SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+        RenderKnifeTab(gridX, gridY + 44, gridW, gridH - 44);
+        return;
+    }
+
+    const std::string displayName = WeaponList[selectedWeaponListIdx].name;
+    const bool isActiveHere = (CurrentWeaponDef == displayDef);
+
+    SC_GUI::DrawStringA(displayName, gridX + 14, gridY + 14,
+        SC_GUI::currentTheme.text, SC_GUI::titleFont, false);
+    SC_GUI::DrawStringA(isActiveHere ? "(em maos)" : "(fora de maos - aplica ao pegar)",
+        gridX + 14 + (float)displayName.size() * 13.0f + 16, gridY + 24,
+        isActiveHere ? Color(255, 90, 220, 110) : SC_GUI::currentTheme.textDim,
+        SC_GUI::mainFont, false);
 
     SC_GUI::TextInput("search_wep", searchBuffer, 128,
-        gridX + 10, gridY + 52, gridW - 20, 30, "Search Skins...");
+        gridX + 14, gridY + 52, gridW - 120, 30, "Search Skins...");
 
     float viewX = gridX;
     float viewY = gridY + 92;
     float viewW = gridW;
     float viewH = gridH - 92;
 
-    float itemW = 140; float itemH = 160; float pad = 12;
+    float itemW = 140; float itemH2 = 160; float pad = 12;
     int cols = (int)((viewW - 20) / (itemW + pad));
     if (cols < 1) cols = 1;
 
     static float scrollY = 0.0f;
     static WeaponsEnum lastWeaponDef = WeaponsEnum::none;
     static bool lastDbReady = false;
-    
-    // Quando o banco de skins fica pronto, força reset do scroll e da arma
-    // para que o menu recarregue as skins corretamente
+
     const bool dbReady = skindb->IsReady();
     if (dbReady && !lastDbReady)
     {
@@ -185,7 +452,7 @@ void RenderWeaponTab(float x, float y, float w, float h)
         lastWeaponDef = WeaponsEnum::none; // força reload das skins
     }
     lastDbReady = dbReady;
-    
+
     if (lastWeaponDef != displayDef) {
         scrollY = 0.0f;
         lastWeaponDef = displayDef;
@@ -196,15 +463,15 @@ void RenderWeaponTab(float x, float y, float w, float h)
         scrollY += SC_GUI::Input.scrollDelta * 0.5f;
     }
 
-    std::vector<SkinInfo_t> availableSkins = skindb->GetWeaponSkins(displayDef);
-
     // Se o banco ainda não carregou, mostra mensagem de aguardo
     if (!skindb->IsReady())
     {
         SC_GUI::DrawStringA("Carregando banco de skins...",
-            gridX + 10, gridY + 100, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+            gridX + 14, gridY + 100, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
         return;
     }
+
+    std::vector<SkinInfo_t> availableSkins = skindb->GetWeaponSkins(displayDef);
 
     std::sort(availableSkins.begin(), availableSkins.end(), [](const SkinInfo_t& a, const SkinInfo_t& b) {
         return a.rarity > b.rarity;
@@ -224,7 +491,7 @@ void RenderWeaponTab(float x, float y, float w, float h)
     }
 
     int rows = ((int)filteredIndices.size() + cols - 1) / cols;
-    float contentHeight = rows * (itemH + pad);
+    float contentHeight = rows * (itemH2 + pad);
 
     float maxScroll = 0.0f;
     float minScroll = -(contentHeight - viewH + pad);
@@ -233,29 +500,35 @@ void RenderWeaponTab(float x, float y, float w, float h)
     if (scrollY < minScroll) scrollY = minScroll;
 
     SC_GUI::DrawStringA(std::to_string(filteredIndices.size()) + " skins",
-        gridX + gridW - 75, gridY + 62, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
+        gridX + gridW - 80, gridY + 62, SC_GUI::currentTheme.textDim, SC_GUI::mainFont, false);
 
     SkinInfo_t currentSkin = skinManager->GetSkin(displayDef);
-    int selectedSkinIndex = 0;
+    int selIdxForDef = 0;
     for (int i = 0; i < (int)availableSkins.size(); i++) {
-        if (availableSkins[i].Paint == currentSkin.Paint) { selectedSkinIndex = i; break; }
+        if (availableSkins[i].Paint == currentSkin.Paint) { selIdxForDef = i; break; }
     }
 
     SC_GUI::SetClip(viewX, viewY, viewW, viewH);
     int displayIdx = 0;
     for (int idx : filteredIndices) {
         float cX = viewX + 10 + (displayIdx % cols) * (itemW + pad);
-        float cY = viewY + scrollY + (displayIdx / cols) * (itemH + pad);
+        float cY = viewY + scrollY + (displayIdx / cols) * (itemH2 + pad);
 
-        if (cY + itemH < viewY || cY > viewY + viewH) { displayIdx++; continue; }
+        if (cY + itemH2 < viewY || cY > viewY + viewH) { displayIdx++; continue; }
 
-        bool selected = (selectedSkinIndex == idx);
-        if (SC_GUI::SkinCard("wskin_" + availableSkins[idx].name, availableSkins[idx].name,
+        bool selected = (selIdxForDef == idx);
+        if (SC_GUI::SkinCard("wskin_" + std::to_string(displayDef) + "_" + availableSkins[idx].name,
+                availableSkins[idx].name,
                 availableSkins[idx].image_url, availableSkins[idx].rarity,
-                cX, cY, itemW, itemH, selected, configManager->diskCacheEnabled)) {
-            if (CurrentWeaponDef != WeaponsEnum::none && availableSkins[idx].Paint != currentSkin.Paint) {
+                cX, cY, itemW, itemH2, selected, configManager->diskCacheEnabled)) {
+
+            // BUGFIX CRÍTICO: a seleção é gravada para a arma EXIBIDA no grid
+            // (displayDef), nunca para a arma em mãos. Antes, navegar até a
+            // skin da AWP enquanto segurava a AK gravava a skin na AK — a AWP
+            // continuava "padrão" e parecia que clicar não fazia nada.
+            if (availableSkins[idx].Paint != currentSkin.Paint) {
                 SkinInfo_t s = availableSkins[idx];
-                s.weaponType = CurrentWeaponDef;
+                s.weaponType = displayDef;
                 skinManager->AddSkin(s);
                 RequestForceUpdate();
             }
@@ -689,7 +962,7 @@ void RenderGloveTab(float x, float y, float w, float h)
     SC_GUI::ResetClip();
 }
 
-static int active_tab = 0;
+static int active_tab = 5; // 5 = Home (aba principal)
 bool MenuOpen = true;
 
 void RenderMenu()
@@ -713,6 +986,12 @@ void RenderMenu()
             x += SC_GUI::Input.mouseDelta.x;
             y += SC_GUI::Input.mouseDelta.y;
         }
+    }
+
+    // Navegacao programatica (ex.: clique num card de arma na aba Home)
+    if (pendingTab >= 0) {
+        active_tab = pendingTab;
+        pendingTab = -1;
     }
 
     // Styles from Theme
@@ -755,11 +1034,12 @@ void RenderMenu()
     float tabW = sidebarW - 20; // Padding
     float tabX = x + 10;
 
-    if (SC_GUI::TabButton("tab_wep", "Weapons", tabX, tabY, tabW, tabH, active_tab == 0)) active_tab = 0;
-    if (SC_GUI::TabButton("tab_knife", "Knives", tabX, tabY + 50, tabW, tabH, active_tab == 2)) active_tab = 2;
-    if (SC_GUI::TabButton("tab_gloves", "Gloves", tabX, tabY + 100, tabW, tabH, active_tab == 4)) active_tab = 4;
-    if (SC_GUI::TabButton("tab_music", "Music Kits", tabX, tabY + 150, tabW, tabH, active_tab == 1)) active_tab = 1;
-    if (SC_GUI::TabButton("tab_settings", "Settings", tabX, tabY + 200, tabW, tabH, active_tab == 3)) active_tab = 3;
+    if (SC_GUI::TabButton("tab_home", "Principal", tabX, tabY, tabW, tabH, active_tab == 5)) active_tab = 5;
+    if (SC_GUI::TabButton("tab_wep", "Weapons", tabX, tabY + 50, tabW, tabH, active_tab == 0)) active_tab = 0;
+    if (SC_GUI::TabButton("tab_knife", "Knives", tabX, tabY + 100, tabW, tabH, active_tab == 2)) active_tab = 2;
+    if (SC_GUI::TabButton("tab_gloves", "Gloves", tabX, tabY + 150, tabW, tabH, active_tab == 4)) active_tab = 4;
+    if (SC_GUI::TabButton("tab_music", "Music Kits", tabX, tabY + 200, tabW, tabH, active_tab == 1)) active_tab = 1;
+    if (SC_GUI::TabButton("tab_settings", "Settings", tabX, tabY + 250, tabW, tabH, active_tab == 3)) active_tab = 3;
 
     // --- Content Area ---
     float cX = x + sidebarW;
@@ -775,6 +1055,8 @@ void RenderMenu()
         case 2: RenderKnifeTab(cX, cY, cW, cH); break;
         case 3: RenderSettingsTab(cX, cY, cW, cH); break;
         case 4: RenderGloveTab(cX, cY, cW, cH); break;
+        case 5: RenderHomeTab(cX, cY, cW, cH); break;
+        default: RenderHomeTab(cX, cY, cW, cH); break;
     }
     SC_GUI::ResetClip();
 }
@@ -829,7 +1111,7 @@ void UpdateActiveMenuDef(const uintptr_t localPlayer)
     if (newDef != WeaponsEnum::none && newDef != CurrentWeaponDef) {
         CurrentWeaponDef = newDef;
         for (int i = 0; i < (int)WeaponList.size(); i++) {
-            if (WeaponList[i].second == CurrentWeaponDef) {
+            if (WeaponList[i].def == CurrentWeaponDef) {
                 selectedWeaponListIdx = i;
                 break;
             }
