@@ -96,10 +96,54 @@ static void PatchRegenDisplacement(const uintptr_t regenerated)
                      "       crash. As skins ainda serao escritas na memoria.\n";
         return;
     }
-    mem.Write<uint16_t>(regenerated + 0x52,
-        static_cast<uint16_t>(Offsets::m_AttributeManager + Offsets::m_Item +
-                              Offsets::m_AttributeList + Offsets::m_Attributes));
-    std::cout << "RegenerateWeaponSkins patcheada (disp -> m_NetworkedDynamicAttributes)\n";
+    // CRASH FIX: escrevia no offset CEGO +0x52 do endereco achado pela assinatura.
+    // A pattern primaria ("48 83 EC ? E8 ...") casa em dezenas de funcoes dentro
+    // de client.dll; quando casava numa funcao errada, +0x52 caia em codigo de
+    // outra instrucao e corrompia o fluxo -> o jogo fechava ao entrar na partida
+    // (exatamente o sintoma relatado). Agora varremos a funcao atras da LEA real
+    // "lea reg,[rip+disp32]" que aponta para C_EconEntity::m_AttributeManager e
+    // so patchamos ESSA instrucao, apos dupla validacao. Se algo nao conferir,
+    // NAO patchamos — as skins continuam funcionando via fallback attributes.
+    const uintptr_t clientBase = mem.GetModuleBase(L"client.dll");
+    uint64_t leaAddr = 0;
+    for (uint64_t off = 0; off < 512 && !leaAddr; ++off)
+    {
+        const uint8_t b0 = mem.Read<uint8_t>(regenerated + off);
+        if (b0 != 0x48 && b0 != 0x4C) continue;
+        const uint8_t modrm = mem.Read<uint8_t>(regenerated + off + 1);
+        if (modrm != 0x05 && modrm != 0x0D && modrm != 0x15) continue; // [rip+disp32]
+        const int32_t disp = mem.Read<int32_t>(regenerated + off + 2);
+        const uint64_t next = regenerated + off + 6;
+        const uint64_t resolved = static_cast<uint64_t>(static_cast<int64_t>(next) + disp);
+        const uint64_t want = clientBase +
+            static_cast<uint64_t>(cs2_dumper::schemas::client_dll::C_EconEntity::m_AttributeManager);
+        if (resolved == want)
+            leaAddr = regenerated + off;
+    }
+
+    if (!leaAddr)
+    {
+        std::cout << "[PATCH] LEA de m_AttributeManager nao encontrada na funcao -\n"
+                     "        patch opcional ignorado (sem risco de crash).\n";
+        return;
+    }
+
+    const uint64_t targetDisp = static_cast<uint64_t>(Offsets::m_Item +
+        cs2_dumper::schemas::client_dll::C_EconItemView::m_NetworkedDynamicAttributes);
+    // O displacement novo deve apontar exatamente para
+    // m_AttributeManager + m_Item + m_NetworkedDynamicAttributes relativo a base.
+    const uint64_t expect = clientBase + static_cast<uint64_t>(Offsets::m_AttributeManager +
+        Offsets::m_Item + cs2_dumper::schemas::client_dll::C_EconItemView::m_NetworkedDynamicAttributes);
+    if (targetDisp > 0x7FFFFFFF || (leaAddr + 6) + targetDisp != expect)
+    {
+        std::cerr << "[PATCH] verificacao do displacement falhou - patch ignorado.\n";
+        return;
+    }
+
+    mem.Write<int32_t>(leaAddr + 2, static_cast<int32_t>(targetDisp));
+    std::cout << "RegenerateWeaponSkins patcheada (LEA valid @ func+0x" << std::hex
+              << (leaAddr - regenerated) << std::dec
+              << " -> m_NetworkedDynamicAttributes)\n";
 }
 
 // Resolve o endereço REAL de RegenerateWeaponSkins via símbolos públicos da

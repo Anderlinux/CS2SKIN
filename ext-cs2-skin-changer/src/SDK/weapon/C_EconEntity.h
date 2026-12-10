@@ -110,21 +110,29 @@ SkinInfo_t GetSkin(const uintptr_t item)
 // mask ainda é aplicado via fallback.
 inline void WriteMeshMaskToModel(const uintptr_t model, const uint64_t mask)
 {
-    const uintptr_t dirtyAttributes = mem.Read<uintptr_t>(model + Offsets::m_pDirtyModelData);
-    if (dirtyAttributes && dirtyAttributes > 0x10000 && dirtyAttributes < 0x7FFFFFFFFFFFULL)
-        mem.Write<uint64_t>(dirtyAttributes + Offsets::m_DrityMeshGroupMask, mask);
-
+    // CRASH FIX: m_pDirtyModelData era um offset HARDCODED (0xD8) de um dump
+    // antigo. No build atual esse deslocamento nao e mais ponteiro — a escrita
+    // seguia para enderecos aleatorios dentro do heap do CS2 e corrompia
+    // memoria do jogo (crash ao entrar na partida). Removida; apenas o campo
+    // oficial do dumper (CModelState::m_MeshGroupMask) e escrito agora.
     mem.Write<uint64_t>(model + Offsets::m_MeshGroupMask, mask);
 }
 
-// Retorna o CModelState da entidade (weapon ou viewmodel HUD), ou 0 se o
-// modelo ainda não estiver carregado.
+// Caminho oficial ate CModelState (a2x/cs2-dumper 2026-12-08):
+//   entity -> m_CBodyComponent (CBodyComponentSkeletonInstance*)
+//          -> +0x80 m_skeletonInstance (CSkeletonInstance)
+//          -> +0x140 m_modelState (CModelState)
+// OBSERVAR: m_pGameSceneNode + m_modelState esta ERRADO — m_pGameSceneNode e um
+// CGameSceneNode*, cujo "m_modelState" herdado fica em CSkeletonInstance que NAO
+// comeca no node. Escrever ali corrompia objetos do jogo -> crash.
 inline uintptr_t GetModelStateAddress(const uintptr_t ent)
 {
     if (!ent || ent < 0x10000) return 0;
-    const uintptr_t node = mem.Read<uintptr_t>(ent + Offsets::m_pGameSceneNode);
-    if (!node || node < 0x10000) return 0;
-    return node + Offsets::m_modelState;
+    const uintptr_t body = mem.Read<uintptr_t>(
+        ent + cs2_dumper::schemas::client_dll::C_BaseEntity::m_CBodyComponent);
+    if (!body || body < 0x10000 || body > 0x7FFFFFFFFFFFULL) return 0;
+    return body + cs2_dumper::schemas::client_dll::CBodyComponentSkeletonInstance::m_skeletonInstance
+               + cs2_dumper::schemas::client_dll::CSkeletonInstance::m_modelState;
 }
 
 // Verificação pós-regeneração: confirma se o jogo REALMENTE trocou o modelo da
@@ -141,11 +149,10 @@ inline std::string GetWeaponModelName(const uintptr_t ent)
 
 void SetMeshMask(const uintptr_t ent, const uint64_t mask)
 {
-    if (!ent) return;
-    const uintptr_t node = mem.Read<uintptr_t>(ent + Offsets::m_pGameSceneNode);
-    if (!node || node < 0x10000) return;
-
-    const uintptr_t model = node + Offsets::m_modelState;
+    // Usa o caminho OFICIAL ate CModelState (m_CBodyComponent -> skeleton ->
+    // modelState). O antigo "node + m_modelState" escrevia fora do objeto.
+    const uintptr_t model = GetModelStateAddress(ent);
+    if (!model) return;
 
     // BUGFIX: antes havia um loop `for (int i = 0; i < 700; i++)` escrevendo o
     // MESMO endereço 700 vezes por tentativa, com Sleep(5) entre tentativas.
@@ -174,10 +181,11 @@ void SetMeshMask(const uintptr_t ent, const uint64_t mask)
 inline void ApplyLegacyMesh(const uintptr_t ent, const bool useLegacy)
 {
     if (!ent) return;
-    const uintptr_t node = mem.Read<uintptr_t>(ent + Offsets::m_pGameSceneNode);
-    if (!node || node < 0x10000) return;
-
-    const uintptr_t model = node + Offsets::m_modelState;
+    // CRASH FIX: usava m_pGameSceneNode + m_modelState (caminho errado — escrevia
+    // fora do CModelState). Agora usa GetModelStateAddress (m_CBodyComponent ->
+    // m_skeletonInstance -> m_modelState), o caminho oficial do dumper.
+    const uintptr_t model = GetModelStateAddress(ent);
+    if (!model) return; // modelo ainda não carregado — nada a fazer
     const uint64_t current = mem.Read<uint64_t>(model + Offsets::m_MeshGroupMask);
     if (!current) return; // modelo ainda não carregado — nada a fazer
 
