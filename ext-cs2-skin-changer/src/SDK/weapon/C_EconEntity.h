@@ -139,6 +139,44 @@ void SetMeshMask(const uintptr_t ent, const uint64_t mask)
     }
 }
 
+// Esconde/apresenta o mesh alternativo de skins "legacy" (modelos antigos).
+// A máscara correta NÃO é (bUsesOldModel + 1): o bit 0 é sempre o corpo base
+// do modelo (escondê-lo deixa a arma INVISÍVEL). A máscara válida é
+// "todos os grupos visíveis, exceto exatamente UM grupo custom alternativo".
+// Estratégia: lemos a máscara atual do jogo (que já mantém todos os grupos
+// padrão ativos) e alternamos um único bit custom (>= 3):
+//   - skin legacy : garante que o bit custom está LIGADO (mesh antigo visível)
+//   - skin normal : garante que o bit custom está DESLIGADO (mesh novo visível)
+// O bit escolhido é o menor grupo custom acima do corpo base; se nenhum for
+// detectável, caímos para o bit 3 (comportamento consistente entre ciclos).
+inline void ApplyLegacyMesh(const uintptr_t ent, const bool useLegacy)
+{
+    if (!ent) return;
+    const uintptr_t node = mem.Read<uintptr_t>(ent + Offsets::m_pGameSceneNode);
+    if (!node || node < 0x10000) return;
+
+    const uintptr_t model = node + Offsets::m_modelState;
+    const uint64_t current = mem.Read<uint64_t>(model + Offsets::m_MeshGroupMask);
+    if (!current) return; // modelo ainda não carregado — nada a fazer
+
+    // Encontra o menor bit custom plausível (ignora o corpo base, bit 0).
+    uint64_t customBit = 0;
+    for (int b = 1; b < 64; ++b)
+    {
+        if (!(current & (1ull << b)))
+        {
+            customBit = (1ull << b);
+            break;
+        }
+    }
+    if (!customBit)
+        customBit = (1ull << 3); // fallback determinístico
+
+    const uint64_t mask = useLegacy ? (current | customBit)
+                                    : (current & ~customBit);
+    WriteMeshMaskToModel(model, mask);
+}
+
 void UpdateHud(const uintptr_t weapon, const uint32_t delay = 200)
 {
     const uintptr_t Identity = mem.Read<uintptr_t>(weapon + Offsets::m_pEntity);

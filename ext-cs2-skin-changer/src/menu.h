@@ -253,9 +253,16 @@ void RenderWeaponTab(float x, float y, float w, float h)
         if (SC_GUI::SkinCard("wskin_" + availableSkins[idx].name, availableSkins[idx].name,
                 availableSkins[idx].image_url, availableSkins[idx].rarity,
                 cX, cY, itemW, itemH, selected, configManager->diskCacheEnabled)) {
-            if (CurrentWeaponDef != WeaponsEnum::none && availableSkins[idx].Paint != currentSkin.Paint) {
+            // BUGFIX: o clique so tinha efeito quando CurrentWeaponDef era valido.
+            // Fora de partida (ou com arma nao mapeada) nada acontecia e a skin
+            // "nao mudava". Agora caimos para a arma exibida no grid, entao o
+            // clique sempre grava a selecao; a aplicacao em si fica a cargo do
+            // loop principal, que reaplica assim que a pawn existe.
+            if (availableSkins[idx].Paint != currentSkin.Paint) {
+                WeaponsEnum targetDef = (CurrentWeaponDef != WeaponsEnum::none)
+                    ? CurrentWeaponDef : displayDef;
                 SkinInfo_t s = availableSkins[idx];
-                s.weaponType = CurrentWeaponDef;
+                s.weaponType = targetDef;
                 skinManager->AddSkin(s);
                 RequestForceUpdate();
             }

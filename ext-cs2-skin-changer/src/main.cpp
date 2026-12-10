@@ -5,6 +5,7 @@
 #include "StateSync.hpp"
 #include "config.h"
 #include <windows.h>
+#include <thread>
 
 int main()
 {
@@ -51,8 +52,14 @@ int main()
         }
     }
 
-    // Dump síncrono — igual ao projeto de referência
-    skindb->Dump();
+    // Dump da base de skins em thread separada: antes era síncrono e bloqueava
+    // o loop inteiro enquanto baixava skins.json do GitHub; sem internet o
+    // programa "congelava" e nada parecia funcionar. Agora o overlay/menu abre
+    // imediatamente e as skins entram no ar assim que o download termina.
+    std::thread([] {
+        skindb->Dump();
+        ForceUpdate = true; // reaplica configs já carregadas quando o DB ficar pronto
+    }).detach();
 
     InitMenu();
 
@@ -110,6 +117,16 @@ int main()
             const uintptr_t pWeaponServices = mem.Read<uintptr_t>(localPlayer + Offsets::m_pWeaponServices);
             if (!pWeaponServices) { Sleep(500); continue; }
 
+            // Troca de arma: o CS2 pode ressincronizar o item do estado de rede e
+            // sobrescrever as escritas feitas na arma anterior — forca um ciclo.
+            static uint32_t lastActiveHandle = 0;
+            const uint32_t activeHandle = mem.Read<uint32_t>(pWeaponServices + Offsets::m_hActiveWeapon);
+            if (activeHandle != lastActiveHandle)
+            {
+                lastActiveHandle = activeHandle;
+                ForceUpdate = true;
+            }
+
             if (skinManager->MusicKit.id > 0)
                 mem.Write<uint16_t>(inventoryServices + Offsets::m_unMusicID, skinManager->MusicKit.id);
 
@@ -120,7 +137,7 @@ int main()
             // Reaplicção periódica — pega os casos em que o jogo resetou o estado
             // sem mudança detectável de pawn/lifeState (troca de round, compra etc.)
             const ULONGLONG now = GetTickCount64();
-            if (now - lastReapply >= kReapplyIntervalMs && !skinManager->Skins.empty())
+            if (now - lastReapply >= kReapplyIntervalMs)
             {
                 ForceUpdate = true;
                 lastReapply = now;
@@ -138,31 +155,75 @@ int main()
                                       (defIndex >= 500 && defIndex <= 526));
                 if (isKnife) continue;
 
-                if (ForceUpdate)
-                    mem.Write<uint32_t>(item + Offsets::m_iItemIDHigh, 0);
+                const SkinInfo_t skin = GetSkin(item);
 
-                if (mem.Read<uint32_t>(item + Offsets::m_iItemIDHigh) == static_cast<uint32_t>(-1))
+                // BUGFIX CRÍTICO: antes existia um atalho
+                //   "if (m_iItemIDHigh == -1) continue;"
+                // que pulava TODAS as armas já marcadas como customizadas.
+                // Como m_iItemIDHigh persiste -1 no estado da rede entre
+                // sessões/ticks, clicar numa skin nova NÃO reaplicava nada:
+                // o ciclo de troca (0 -> regenerar -> -1) só acontecia uma vez.
+                // Agora detectamos mudanças comparando o paint realmente
+                // gravado na memória com o paint selecionado no menu.
+                int32_t curPaint = mem.Read<int32_t>(weapon + Offsets::m_nFallbackPaintKit);
+                if (curPaint <= 0 && skin.Paint)
+                {
+                    // Fallback zerado mas ItemIDHigh == -1: o jogo provavelmente
+                    // já materializou os atributos dinâmicos — lê o paint real.
+                    const CPtrGameVector attrs =
+                        mem.Read<CPtrGameVector>(item + Offsets::m_AttributeList + Offsets::m_Attributes);
+                    if (attrs.ptr > 0x10000 && attrs.size > 0 && attrs.size <= MaxEconItemAttributeManager)
+                    {
+                        const CEconItemAttribute a0 =
+                            mem.Read<CEconItemAttribute>(attrs.ptr); // def 6 = Paint
+                        if (a0.defIndex == ItemAttributeDefinitions::Paint)
+                            curPaint = static_cast<int32_t>(a0.value);
+                    }
+                }
+
+                const bool alreadyApplied = (static_cast<uint32_t>(mem.Read<uint32_t>(item + Offsets::m_iItemIDHigh))
+                                                 == static_cast<uint32_t>(-1))
+                                            && (curPaint == skin.Paint);
+
+                if (alreadyApplied && !ForceUpdate)
+                    continue; // nada mudou — não perturba o estado da arma
+
+                // Reaplica do zero: limpa ItemIDHigh e remove atributos dinâmicos
+                // antigos para que Create() consiga reinstalar o novo conjunto.
+                mem.Write<uint32_t>(item + Offsets::m_iItemIDHigh, 0);
+                econItemAttributeManager.Remove(item);
+
+                if (!skin.Paint)
+                {
+                    // Usuário voltou para a skin padrão (Vanilla): arma limpa,
+                    // sem fallback e sem atributos customizados.
+                    mem.Write<uint32_t>(weapon + Offsets::m_nFallbackPaintKit, 0);
+                    ShouldUpdate = true;
                     continue;
-
-                mem.Write<uint32_t>(item + Offsets::m_iItemIDHigh, static_cast<uint32_t>(-1));
-
-                SkinInfo_t skin = GetSkin(item);
-                if (!skin.Paint) continue;
+                }
 
                 mem.Write<uint32_t>(weapon + Offsets::m_nFallbackPaintKit, skin.Paint);
                 mem.Write<float>(weapon + Offsets::m_flFallbackWear, 0.01f);
                 mem.Write<int32_t>(weapon + Offsets::m_nFallbackSeed, 0);
+                // Marca o item como customizado DEPOIS das escritas — é isso que
+                // faz o CS2 regenerar o modelo lendo os fallbacks/atributos.
+                mem.Write<uint32_t>(item + Offsets::m_iItemIDHigh, static_cast<uint32_t>(-1));
 
-                const uint64_t   mask      = skin.bUsesOldModel + 1;
-                const uintptr_t  hudWeapon = GetHudWeapon(weapon);
+                // Mesh alternativo p/ skins legacy (modelos antigos).
+                // OBSERVAÇÃO: a máscara antiga (bUsesOldModel + 1) ligava/desligava
+                // o bit 0 = corpo base do modelo, deixando a arma invisível ou sem
+                // efeito. ApplyLegacyMesh alterna apenas um grupo custom, mantendo
+                // o corpo sempre visível.
+                const uintptr_t hudWeapon = GetHudWeapon(weapon);
+                ApplyLegacyMesh(weapon,    skin.bUsesOldModel);
                 if (hudWeapon)
-                {
-                    SetMeshMask(weapon, mask);
-                    SetMeshMask(hudWeapon, mask);
-                }
+                    ApplyLegacyMesh(hudWeapon, skin.bUsesOldModel);
 
                 econItemAttributeManager.Create(item, skin);
                 ShouldUpdate = true;
+
+                if (SkinChangerVerboseLogs())
+                    std::cout << "[APPLY] wep=" << defIndex << " paint=" << skin.Paint << "\n";
             }
 
             if (ShouldUpdate || ForceUpdate)

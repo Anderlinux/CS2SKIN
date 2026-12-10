@@ -80,7 +80,23 @@ public:
 		if (preAttributes.size || preAttributes.ptr)
 			return;
 		
-		const uintptr_t memBlock = mem.Allocate();
+		// BUGFIX: Allocate() sem endereco pode falhar (VirtualAllocEx retorna NULL)
+		// quando nao ha regiao livre no padrao; sem bloco a lista de atributos
+		// nunca era instalada e o CS2 seguia renderizando a skin padrao.
+		// Fallback: tenta regioes proximas a client.dll (256MB abaixo/acima).
+		uintptr_t memBlock = mem.Allocate();
+		if (!memBlock)
+		{
+			const uintptr_t base = mem.GetModuleBase(L"client.dll");
+			for (int i = 1; i <= 8 && !memBlock; ++i)
+			{
+				memBlock = mem.Allocate(base + static_cast<uintptr_t>(i) * 0x10000000ULL);
+				if (!memBlock)
+					memBlock = mem.Allocate(base - static_cast<uintptr_t>(i) * 0x10000000ULL);
+			}
+		}
+		if (!memBlock)
+			return; // sem memoria alocada, nada a instalar
 
 		for (uint8_t i = 0; i < attributes.size(); i++)
 			mem.Write<CEconItemAttribute>(memBlock + (i * sizeof(CEconItemAttribute)), attributes[i]);
