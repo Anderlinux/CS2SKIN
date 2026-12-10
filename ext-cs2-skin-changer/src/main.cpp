@@ -492,7 +492,7 @@ int main()
                     // Fallback zerado mas ItemIDHigh == -1: o jogo provavelmente
                     // já materializou os atributos dinâmicos — lê o paint real.
                     const CPtrGameVector attrs =
-                        mem.Read<CPtrGameVector>(item + Offsets::m_AttributeList + Offsets::m_Attributes);
+                        mem.Read<CPtrGameVector>(item + Offsets::m_NetworkedDynamicAttributes + Offsets::m_Attributes);
                     if (attrs.ptr > 0x10000 && attrs.size > 0 && attrs.size <= MaxEconItemAttributeManager)
                     {
                         const CEconItemAttribute a0 =
