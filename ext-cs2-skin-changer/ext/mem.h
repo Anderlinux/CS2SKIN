@@ -484,7 +484,11 @@ public:
 
         HANDLE hThread = CreateThread(funcAddress, arg);
         if (hThread) {
-            WaitForSingleObject(hThread, INFINITE);
+            // CRASH FIX: WaitForSingleObject(INFINITE) travava o loop inteiro se a
+            // funcao remota nunca terminasse (ex.: assinatura casou em funcao que
+            // espera lock do render). Timeout de 3s: a thread remota continua no
+            // jogo, mas n6s paramos de esperar e fechamos o handle.
+            WaitForSingleObject(hThread, 3000);
             CloseHandle(hThread);
         }
     }

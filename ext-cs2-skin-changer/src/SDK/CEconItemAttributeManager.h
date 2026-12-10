@@ -1,7 +1,24 @@
 #include <iostream>
 #include <vector>
+#include <unordered_set>
+#include <mutex>
 
 #include "../../ext/skindb.h"
+
+// CRASH FIX: registro de blocos que NOS alocamos no CS2 via VirtualAllocEx.
+// O Remove() antigo chamava VirtualFreeEx em QUALQUER ponteiro lido da lista de
+// atributos — inclusive ponteiros do heap interno do jogo. Isso liberava/regava
+// memoria que nao era nossa e corrompia o processo (crash ao entrar na partida).
+inline std::unordered_set<uintptr_t>& OwnedBlocks()
+{
+	static std::unordered_set<uintptr_t> s;
+	return s;
+}
+inline std::mutex& OwnedBlocksMutex()
+{
+	static std::mutex m;
+	return m;
+}
 
 #pragma once
 
@@ -97,6 +114,10 @@ public:
 		}
 		if (!memBlock)
 			return; // sem memoria alocada, nada a instalar
+		{
+			std::lock_guard<std::mutex> lk(OwnedBlocksMutex());
+			OwnedBlocks().insert(memBlock); // marca como nosso p/ poder liberar depois
+		}
 
 		for (uint8_t i = 0; i < attributes.size(); i++)
 			mem.Write<CEconItemAttribute>(memBlock + (i * sizeof(CEconItemAttribute)), attributes[i]);
@@ -115,11 +136,19 @@ public:
 		if (!attributes.size)
 			return;
 
-		const uint64_t pSize = attributes.size * sizeof(CEconItemAttribute);
+		// So libera o bloco se ele foi alocado POR NOS (ver OwnedBlocks()).
+		// Ponteiros do heap do jogo nunca passam por VirtualFreeEx.
+		bool owned = false;
+		{
+			std::lock_guard<std::mutex> lk(OwnedBlocksMutex());
+			auto it = OwnedBlocks().find(attributes.ptr);
+			if (it != OwnedBlocks().end()) { owned = true; OwnedBlocks().erase(it); }
+		}
 
 		mem.Write<CPtrGameVector>(AttributeList, CPtrGameVector());
 
-		mem.Free(attributes.ptr);
+		if (owned)
+			mem.Free(attributes.ptr);
 	}
 };
 CEconItemAttributeManager econItemAttributeManager;
