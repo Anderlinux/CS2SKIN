@@ -93,7 +93,7 @@ public:
 		Remove(item);
 
 		// Verify cleanup succeeded
-		const CPtrGameVector preAttributes = mem.Read<CPtrGameVector>(item + Offsets::m_AttributeList + Offsets::m_Attributes);
+		const CPtrGameVector preAttributes = mem.Read<CPtrGameVector>(item + Offsets::m_NetworkedDynamicAttributes + Offsets::m_Attributes);
 		if (preAttributes.size || preAttributes.ptr)
 			return;
 		
@@ -126,12 +126,12 @@ public:
 		Attributes.size = attributes.size();
 		Attributes.ptr = memBlock;
 
-		mem.Write<CPtrGameVector>(item + Offsets::m_AttributeList + Offsets::m_Attributes, Attributes);
+		mem.Write<CPtrGameVector>(item + Offsets::m_NetworkedDynamicAttributes + Offsets::m_Attributes, Attributes);
 	}
 
 	void Remove(const uintptr_t item)
 	{
-		const uintptr_t AttributeList = item + Offsets::m_AttributeList + Offsets::m_Attributes;
+		const uintptr_t AttributeList = item + Offsets::m_NetworkedDynamicAttributes + Offsets::m_Attributes;
 		const CPtrGameVector attributes = mem.Read<CPtrGameVector>(AttributeList);
 		if (!attributes.size)
 			return;
