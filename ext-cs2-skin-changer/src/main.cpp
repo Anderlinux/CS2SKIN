@@ -14,7 +14,7 @@
 
 // Exibida no console e (futuramente) no menu — ajuda a conferir se o build do
 // dump (ext/a2x) bate com o client.dll em execução.
-static constexpr const char* kDumpVersion = "a2x/cs2-dumper 2026-05-08";
+static constexpr const char* kDumpVersion = "a2x/cs2-dumper 2026-12-08";
 
 typedef NTSTATUS(WINAPI* NtQueryInformationProcessFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 
@@ -174,17 +174,20 @@ static uintptr_t FindRegenBySymbols()
     }
 
     uintptr_t result = 0;
-    SYMBOL_INFOW bufW;
-    wchar_t nameBuf[256];
-    bufW.SizeOfStruct = sizeof(SYMBOL_INFOW);
-    bufW.MaxNameLen   = 255;
-    // SYMBOL_INFOW.Name e um buffer de tamanho variavel no final da struct.
-    std::memcpy(&bufW.Name, nameBuf, sizeof(nameBuf));
+    // SYMBOL_INFOW.Name e um buffer de tamanho variavel no FINAL da struct:
+    // alocamos uma unica regiao contigua (struct + area de nome) para que
+    // SymFromNameW escreva o nome sem estourar nenhuma variavel local.
+    constexpr DWORD kMaxNameLen = 255;
+    constexpr size_t kNameAreaBytes = (kMaxNameLen + 1) * sizeof(wchar_t);
+    std::vector<uint8_t> symBlob(sizeof(SYMBOL_INFOW) + kNameAreaBytes, 0);
+    auto* pSym = reinterpret_cast<PSYMBOL_INFOW>(symBlob.data());
+    pSym->SizeOfStruct = sizeof(SYMBOL_INFO); // ANSI (dbghelp usa isto p/ layout interno)
+    pSym->MaxNameLen   = kMaxNameLen;
 
-    if (SymFromNameW(mem.hProcess, L"RegenerateWeaponSkins", &bufW))
+    if (SymFromNameW(mem.hProcess, L"RegenerateWeaponSkins", pSym))
     {
         // Address retornado pelo dbghelp é virtual no contexto do processo alvo.
-        result = static_cast<uintptr_t>(bufW.Address);
+        result = static_cast<uintptr_t>(pSym->Address);
 
         // Traduz VA(cs2.exe) -> VA(client.dll): localiza o PEB do alvo para
         // ler a lista de módulos e achar a base exata de cs2.exe.

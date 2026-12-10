@@ -153,19 +153,22 @@ namespace Sigs
             return 0;
 
         uintptr_t result = 0;
-        SYMBOL_INFOW bufW{};
-        wchar_t nameBuf[256];
-        bufW.SizeOfStruct = sizeof(SYMBOL_INFOW);
-        bufW.MaxNameLen = 255;
-        // SYMBOL_INFOW.Name e um buffer de tamanho variavel no final da struct.
-        std::memcpy(&bufW.Name, nameBuf, sizeof(nameBuf));
+        // SYMBOL_INFOW.Name e um buffer de tamanho variavel no FINAL da struct:
+        // alocamos uma unica regiao contigua (struct + area de nome) para que
+        // SymFromNameW escreva o nome sem estourar nenhuma variavel local.
+        constexpr DWORD kMaxNameLen = 255;
+        constexpr size_t kNameAreaBytes = (kMaxNameLen + 1) * sizeof(wchar_t);
+        alignas(void*) std::vector<uint8_t> symBlob(sizeof(SYMBOL_INFOW) + kNameAreaBytes, 0);
+        auto* pSym = reinterpret_cast<PSYMBOL_INFOW>(symBlob.data());
+        pSym->SizeOfStruct = sizeof(SYMBOL_INFO); // ANSI (dbghelp usa isto p/ layout interno)
+        pSym->MaxNameLen   = kMaxNameLen;
 
-        if (SymFromNameW(mem.hProcess, L"RegenerateWeaponSkins", &bufW))
+        if (SymFromNameW(mem.hProcess, L"RegenerateWeaponSkins", pSym))
         {
             const uintptr_t cs2Base = FindTargetModuleBase(L"cs2.exe");
-            if (cs2Base && bufW.Address > cs2Base)
+            if (cs2Base && pSym->Address > cs2Base)
             {
-                const uint64_t rva = static_cast<uint64_t>(bufW.Address) - cs2Base;
+                const uint64_t rva = static_cast<uint64_t>(pSym->Address) - cs2Base;
                 uint64_t fileOff = 0;
                 if (RvaToFileOffset(exePath, rva, fileOff))
                 {
