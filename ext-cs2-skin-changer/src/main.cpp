@@ -19,13 +19,28 @@ int main()
     }
     std::cout << "Conectado ao CS2 (PID " << mem.processId << ")\n";
 
-    const auto regenerateWeaponSkins = Sigs::FindRegenerateWeaponSkins();
-    if (regenerateWeaponSkins)
+    // BUGFIX: a assinatura de RegenerateWeaponSkins era escaneada ANTES de o CS2 estar
+    // conectado. O construtor de Memory falha (throw) quando cs2.exe ainda não rodou,
+    // então `mem.hProcess` era null e o SigScan retornava 0 -> Sigs::RegenerateWeaponSkins
+    // ficava 0 para SEMPRE (UpdateWeapons nunca chamava a função do jogo).
+    // Agora reconectamos o sig NESTE ponto, com o processo já aberto.
+    if (!Sigs::RegenerateWeaponSkins)
     {
-        mem.Write<uint16_t>(regenerateWeaponSkins + 0x52,
-            static_cast<uint16_t>(Offsets::m_AttributeManager + Offsets::m_Item +
-                                  Offsets::m_AttributeList + Offsets::m_Attributes));
-        std::cout << "RegenerateWeaponSkins patcheado\n";
+        const uintptr_t regenerated = Sigs::FindRegenerateWeaponSkins();
+        if (regenerated)
+        {
+            const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = regenerated;
+
+            // Patch do displacement da instrução em regenerated+0x52:
+            // aponta o offset de m_iItemIDHigh (dentro de C_EconItemView) para o início
+            // da lista de atributos dinâmicos, forçando o CS2 a tratar o item como
+            // "customizado" e regenerar as skins ao chamar RegenerateWeaponSkins.
+            // OBS: 0x52 é um hardcoded RISCOSO — se o CS2 atualizar, valide no x64dbg.
+            mem.Write<uint16_t>(regenerated + 0x52,
+                static_cast<uint16_t>(Offsets::m_AttributeManager + Offsets::m_Item +
+                                      Offsets::m_AttributeList + Offsets::m_Attributes));
+            std::cout << "RegenerateWeaponSkins patcheado\n";
+        }
     }
 
     // Dump síncrono — igual ao projeto de referência
@@ -69,6 +84,13 @@ int main()
                 lastLocalPlayer = localPlayer;
                 lastLifeState   = lifeState;
             }
+
+            // BUGFIX: o menu chama RequestForceUpdate() (g_RequestForceUpdate), mas o
+            // loop principal só observava a variável global `ForceUpdate` de skindb.h.
+            // Resultado: clicar numa skin NÃO reaplicava nada — as skins "não funcionavam".
+            // Aqui consumimos o flag atômico e propagamos para o ForceUpdate do loop.
+            if (g_RequestForceUpdate.exchange(false, std::memory_order_relaxed))
+                ForceUpdate = true;
 
             const uintptr_t pWeaponServices = mem.Read<uintptr_t>(localPlayer + Offsets::m_pWeaponServices);
             if (!pWeaponServices) { Sleep(500); continue; }
