@@ -5,7 +5,214 @@
 #include "StateSync.hpp"
 #include "config.h"
 #include <windows.h>
+#include <dbghelp.h>
+#include <tlhelp32.h>
+#include <winternl.h>
 #include <thread>
+
+#pragma comment(lib, "dbghelp.lib")
+
+// Exibida no console e (futuramente) no menu — ajuda a conferir se o build do
+// dump (ext/a2x) bate com o client.dll em execução.
+static constexpr const char* kDumpVersion = "a2x/cs2-dumper 2026-05-08";
+
+typedef NTSTATUS(WINAPI* NtQueryInformationProcessFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+// Descobre o caminho completo do executável do CS2 (para o SymInitialize).
+static std::wstring GetProcessExePath(DWORD pid)
+{
+    std::wstring path(4096, L'\0');
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    DWORD len = static_cast<DWORD>(path.size());
+    if (QueryFullProcessImageNameW(h, 0, path.data(), &len))
+        path.resize(len);
+    else
+        path.clear();
+    CloseHandle(h);
+    return path;
+}
+
+// Converte RVA -> offset de arquivo usando os headers PE do cs2.exe em disco.
+// (RVA != file offset: as seções têm alinhamentos diferentes.)
+static bool RvaToFileOffset(const std::wstring& exePath, uint64_t rva, uint64_t& fileOff)
+{
+    fileOff = 0;
+    HANDLE hFile = CreateFileW(exePath.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    bool ok = false;
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    DWORD br = 0;
+    if (ReadFile(hFile, &dos, sizeof(dos), &br, nullptr) && br == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+        SetFilePointer(hFile, dos.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+        ReadFile(hFile, &nt, sizeof(nt), &br, nullptr) && br == sizeof(nt) && nt.Signature == IMAGE_NT_SIGNATURE)
+    {
+        IMAGE_SECTION_HEADER sec[16]{};
+        const WORD nsec = nt.FileHeader.NumberOfSections <= 16 ? nt.FileHeader.NumberOfSections : 16;
+        SetFilePointer(hFile, dos.e_lfanew + (LONG)sizeof(nt), nullptr, FILE_BEGIN);
+        if (ReadFile(hFile, sec, sizeof(IMAGE_SECTION_HEADER) * nsec, &br, nullptr))
+        {
+            for (WORD i = 0; i < nsec; ++i)
+            {
+                const uint64_t vaBegin = sec[i].VirtualAddress;
+                const uint64_t vaEnd   = vaBegin + sec[i].Misc.VirtualSize;
+                if (rva >= vaBegin && rva < vaEnd)
+                {
+                    fileOff = sec[i].PointerToRawData + (rva - vaBegin);
+                    ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    CloseHandle(hFile);
+    return ok;
+}
+
+// Validação da assinatura de RegenerateWeaponSkins ANTES de patchar o byte em
+// +0x52. Se o pattern casou em outra função (falso positivo), escrever nesse
+// offset corrompe código do jogo → crash aleatório. A função real começa com
+// "sub rsp, imm8" (48 83 EC XX); qualquer outro prefixo = não patchar.
+static bool ValidateRegenPrologue(const uintptr_t func)
+{
+    if (!func) return false;
+    const uint8_t b0 = mem.Read<uint8_t>(func + 0);
+    const uint8_t b1 = mem.Read<uint8_t>(func + 1);
+    const uint8_t b2 = mem.Read<uint8_t>(func + 2);
+    const bool subRspImm8 = (b0 == 0x48 && b1 == 0x83 && b2 == 0xEC); // rex.W sub rsp, imm8
+    const bool subRsp32   = (b0 == 0x48 && b1 == 0x81 && b2 == 0xEC); // rex.W sub rsp, imm32
+    return subRspImm8 || subRsp32;
+}
+
+static void PatchRegenDisplacement(const uintptr_t regenerated)
+{
+    if (!ValidateRegenPrologue(regenerated))
+    {
+        std::cerr << "AVISO: assinatura encontrou um endereco que NAO e o prologo esperado\n"
+                     "       de RegenerateWeaponSkins (sub rsp). PATCH ABORTADO para evitar\n"
+                     "       crash. As skins ainda serao escritas na memoria.\n";
+        return;
+    }
+    mem.Write<uint16_t>(regenerated + 0x52,
+        static_cast<uint16_t>(Offsets::m_AttributeManager + Offsets::m_Item +
+                              Offsets::m_AttributeList + Offsets::m_Attributes));
+    std::cout << "RegenerateWeaponSkins patcheada (disp -> m_NetworkedDynamicAttributes)\n";
+}
+
+// Resolve o endereço REAL de RegenerateWeaponSkins via símbolos públicos da
+// Valve (cs2.exe exporta "RegenerateWeaponSkins(void)"). Mais confiável que
+// sigscan entre updates do jogo.
+static uintptr_t FindRegenBySymbols()
+{
+    const std::wstring exePath = GetProcessExePath(mem.processId);
+    if (exePath.empty())
+    {
+        std::cerr << "[SYM] caminho do cs2.exe nao obtido\n";
+        return 0;
+    }
+
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+    if (!SymInitialize(mem.hProcess, exePath.c_str(), TRUE))
+    {
+        std::cerr << "[SYM] SymInitialize falhou (gle=" << GetLastError() << ")\n";
+        return 0;
+    }
+
+    uintptr_t result = 0;
+    SYMBOL_INFOW bufW;
+    wchar_t nameBuf[256];
+    bufW.SizeOfStruct = sizeof(SYMBOL_INFOW);
+    bufW.MaxNameLen   = 255;
+    bufW.Name         = nameBuf;
+
+    if (SymFromNameW(mem.hProcess, L"RegenerateWeaponSkins", &bufW))
+    {
+        const ULONGLONG modBase = (ULONGLONG)mem.GetModuleBase(L"cs2.exe");
+        if (!modBase)
+        {
+            MODULEINFO mi{};
+            if (SymGetModuleInfoW64(mem.hProcess, (DWORD64)mem.hProcess, &mi)) {} // best-effort
+        }
+        // Address retornado pelo dbghelp é virtual no contexto do processo alvo.
+        result = static_cast<uintptr_t>(bufW.Address);
+
+        // Traduz VA(cs2.exe) -> VA(client.dll): localiza o PEB do alvo para
+        // ler a lista de módulos e achar a base exata de cs2.exe.
+        uintptr_t cs2Base = 0;
+        HMODULE self = LoadLibraryW(L"ntdll.dll");
+        auto pNtQuery = self ? reinterpret_cast<NtQueryInformationProcessFn>(
+            GetProcAddress(self, "NtQueryInformationProcess")) : nullptr;
+        if (pNtQuery)
+        {
+            PROCESS_BASIC_INFORMATION pbi{};
+            ULONG retLen = 0;
+            if (pNtQuery(mem.hProcess, 0 /*ProcessBasicInformation*/, &pbi, sizeof(pbi), &retLen) == 0 && pbi.PebBaseAddress)
+            {
+                uintptr_t ldr = mem.Read<uintptr_t>(reinterpret_cast<uintptr_t>(pbi.PebBaseAddress) + 0x18);
+                uintptr_t head = mem.Read<uintptr_t>(ldr + 0x20); // InMemoryOrderModuleList.Flink
+                uintptr_t cur = head;
+                for (int i = 0; i < 256 && cur && cur != head; ++i)
+                {
+                    const uintptr_t entry = cur - 0x10; // CONTAINING_RECORD (Flink em +0x10)
+                    const uintptr_t dllBase = mem.Read<uintptr_t>(entry + 0x30);
+                    uintptr_t namePtr = mem.Read<uintptr_t>(entry + 0x48); // US Buffer (UNICODE_STRING*)
+                    USHORT nameLen = mem.Read<USHORT>(entry + 0x40);
+                    if (namePtr && nameLen && nameLen < 1024)
+                    {
+                        std::vector<wchar_t> nm(nameLen / 2 + 1, 0);
+                        SIZE_T rd = 0;
+                        if (ReadProcessMemory(mem.hProcess, namePtr, nm.data(), nameLen, &rd) && rd == nameLen)
+                        {
+                            std::wstring wname(nm.data(), nm.data() + nm.size() - 1);
+                            std::transform(wname.begin(), wname.end(), wname.begin(), ::towlower);
+                            if (wname.find(L"cs2.exe") != std::wstring::npos)
+                            { cs2Base = dllBase; break; }
+                        }
+                    }
+                    cur = mem.Read<uintptr_t>(cur);
+                }
+            }
+        }
+
+        if (cs2Base)
+        {
+            const uint64_t rva = static_cast<uint64_t>(result) - cs2Base;
+            uint64_t fileOff = 0;
+            if (RvaToFileOffset(exePath, rva, fileOff))
+            {
+                const uintptr_t clientBase = mem.GetModuleBase(L"client.dll");
+                if (clientBase)
+                {
+                    const uint8_t b0 = mem.Read<uint8_t>(clientBase + fileOff + 0);
+                    const uint8_t b1 = mem.Read<uint8_t>(clientBase + fileOff + 1);
+                    const uint8_t b2 = mem.Read<uint8_t>(clientBase + fileOff + 2);
+                    if ((b0 == 0x48 && b1 == 0x83 && b2 == 0xEC) ||
+                        (b0 == 0x48 && b1 == 0x81 && b2 == 0xEC))
+                    {
+                        result = clientBase + fileOff;
+                        std::cout << "[SYM] RegenerateWeaponSkins via simbolos @ client.dll+0x"
+                                  << std::hex << fileOff << std::dec << "\n";
+                    }
+                    else
+                    {
+                        std::cerr << "[SYM] simbolo resolveu mas o prologo nao confere; mantendo sigscan\n";
+                        result = 0;
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        std::cerr << "[SYM] SymFromName(RegenerateWeaponSkins) falhou (gle=" << GetLastError() << ")\n";
+    }
+
+    SymCleanup(mem.hProcess);
+    return result;
+}
 
 int main()
 {
@@ -25,22 +232,15 @@ int main()
     // então `mem.hProcess` era null e o SigScan retornava 0 -> Sigs::RegenerateWeaponSkins
     // ficava 0 para SEMPRE (UpdateWeapons nunca chamava a função do jogo).
     // Agora reconectamos o sig NESTE ponto, com o processo já aberto.
+    std::cout << "[INFO] dump: " << kDumpVersion
+              << " | client.dll @ 0x" << std::hex << mem.GetModuleBase(L"client.dll") << std::dec << "\n";
     if (!Sigs::RegenerateWeaponSkins)
     {
         const uintptr_t regenerated = Sigs::FindRegenerateWeaponSkins();
         if (regenerated)
         {
             const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = regenerated;
-
-            // Patch do displacement da instrução em regenerated+0x52:
-            // aponta o offset de m_iItemIDHigh (dentro de C_EconItemView) para o início
-            // da lista de atributos dinâmicos, forçando o CS2 a tratar o item como
-            // "customizado" e regenerar as skins ao chamar RegenerateWeaponSkins.
-            // OBS: 0x52 é um hardcoded RISCOSO — se o CS2 atualizar, valide no x64dbg.
-            mem.Write<uint16_t>(regenerated + 0x52,
-                static_cast<uint16_t>(Offsets::m_AttributeManager + Offsets::m_Item +
-                                      Offsets::m_AttributeList + Offsets::m_Attributes));
-            std::cout << "RegenerateWeaponSkins patcheado\n";
+            PatchRegenDisplacement(regenerated);
         }
         else
         {
@@ -48,8 +248,15 @@ int main()
             // skin — as mudanças ficam invisíveis dentro do jogo (skin padrão).
             std::cerr << "AVISO: assinatura de RegenerateWeaponSkins nao encontrada!\n"
                          "       As skins serao escritas na memoria mas o jogo nao vai\n"
-                         "       re-renderiza-las. Atualize as patterns em ext/sigs.h.\n";
+                         "       re-renderiza-las. Atualize as patterns em ext/sigs.h. (dump: "
+                      << kDumpVersion << ")\n";
         }
+    }
+    else
+    {
+        // O scan global pode ter achado um endereço válido antes de main() — ainda
+        // assim validamos/patchamos aqui, pois o displacement depende dos offsets.
+        PatchRegenDisplacement(Sigs::RegenerateWeaponSkins);
     }
 
     // Dump da base de skins em thread separada: antes era síncrono e bloqueava

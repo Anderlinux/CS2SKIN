@@ -117,6 +117,28 @@ inline void WriteMeshMaskToModel(const uintptr_t model, const uint64_t mask)
     mem.Write<uint64_t>(model + Offsets::m_MeshGroupMask, mask);
 }
 
+// Retorna o CModelState da entidade (weapon ou viewmodel HUD), ou 0 se o
+// modelo ainda não estiver carregado.
+inline uintptr_t GetModelStateAddress(const uintptr_t ent)
+{
+    if (!ent || ent < 0x10000) return 0;
+    const uintptr_t node = mem.Read<uintptr_t>(ent + Offsets::m_pGameSceneNode);
+    if (!node || node < 0x10000) return 0;
+    return node + Offsets::m_modelState;
+}
+
+// Verificação pós-regeneração: confirma se o jogo REALMENTE trocou o modelo da
+// arma para o da skin selecionada. Quando uma paint kit não existe para aquela
+// arma no build atual do jogo, o CS2 cai silenciosamente no modelo vanilla —
+// é exatamente o sintoma "clico na skin e continua a skin padrão". Este log
+// mostra qual modelo está montado agora em cada arma.
+inline std::string GetWeaponModelName(const uintptr_t ent)
+{
+    const uintptr_t model = GetModelStateAddress(ent);
+    if (!model) return "<no-model>";
+    return mem.ReadCUtlSymbolLarge(model + cs2_dumper::schemas::client_dll::CModelState::m_ModelName);
+}
+
 void SetMeshMask(const uintptr_t ent, const uint64_t mask)
 {
     if (!ent) return;
@@ -211,9 +233,6 @@ void UpdateWeapons(const std::vector<uintptr_t>& weapons)
         if (regenerated)
         {
             const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = regenerated;
-            mem.Write<uint16_t>(regenerated + 0x52,
-                static_cast<uint16_t>(Offsets::m_AttributeManager + Offsets::m_Item +
-                                      Offsets::m_AttributeList + Offsets::m_Attributes));
             std::cout << "[SIG] RegenerateWeaponSkins encontrada em runtime\n";
         }
         else
@@ -222,6 +241,16 @@ void UpdateWeapons(const std::vector<uintptr_t>& weapons)
                          "apenas visualmente apos troca de arma/round\n";
             return;
         }
+    }
+
+    // Validação defensiva: só chamamos / patchamos se o endereço tem o prólogo
+    // esperado. Um falso positivo aqui (função errada) poderia CRASHAR o jogo
+    // ao executar CreateRemoteThread nele — muito pior que "skin não aparece".
+    if (!Sigs::HasValidPrologue(Sigs::RegenerateWeaponSkins))
+    {
+        std::cerr << "[SIG] endereco de RegenerateWeaponSkins com prologo invalido - chamada abortada\n";
+        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
+        return;
     }
 
     mem.CallThread(Sigs::RegenerateWeaponSkins);
