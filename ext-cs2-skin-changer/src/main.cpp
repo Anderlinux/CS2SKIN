@@ -104,7 +104,7 @@ static bool ValidateRegenPrologue(const uintptr_t func)
     return subRspImm8 || subRsp32;
 }
 
-static void PatchRegenDisplacement(const uintptr_t regenerated)
+[[maybe_unused]] static void PatchRegenDisplacement(const uintptr_t regenerated)
 {
     if (!IsRegenPatchEnabled())
     {
@@ -174,7 +174,7 @@ static void PatchRegenDisplacement(const uintptr_t regenerated)
 // Resolve o endereço REAL de RegenerateWeaponSkins via símbolos públicos da
 // Valve (cs2.exe exporta "RegenerateWeaponSkins(void)"). Mais confiável que
 // sigscan entre updates do jogo.
-static uintptr_t FindRegenBySymbols()
+[[maybe_unused]] static uintptr_t FindRegenBySymbols()
 {
     const std::wstring exePath = GetProcessExePath(mem.processId);
     if (exePath.empty())
@@ -315,7 +315,9 @@ int main()
         if (regenerated)
         {
             const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = regenerated;
-            PatchRegenDisplacement(regenerated);
+            // NAO patchamos displacement: o endereco pode ser um falso positivo
+            // de sigscan e escrever em client.dll corrompe o jogo. As skins
+            // funcionam via fallbacks + chamada remota segura de regen.
         }
         else
         {
@@ -329,9 +331,10 @@ int main()
     }
     else
     {
-        // O scan global pode ter achado um endereço válido antes de main() — ainda
-        // assim validamos/patchamos aqui, pois o displacement depende dos offsets.
-        PatchRegenDisplacement(Sigs::RegenerateWeaponSkins);
+        // Scan global achou algo — apenas informamos; patch continua desativado.
+        std::cout << "[INFO] RegenerateWeaponSkins @ 0x" << std::hex
+                  << Sigs::RegenerateWeaponSkins << std::dec
+                  << " (patch de displacement desativado por seguranca)\n";
     }
 
     // Dump da base de skins em thread separada: antes era síncrono e bloqueava
@@ -359,6 +362,11 @@ int main()
     // A cada ~1,5s forçamos um ciclo de re-aplicação (barato: só escritas).
     ULONGLONG lastReapply = GetTickCount64();
     constexpr ULONGLONG kReapplyIntervalMs = 1500;
+
+    // Cooldown pos-troca-de-arma (ver acima): enquanto ativo, o ciclo pesado de
+    // aplicacao e a regeneracao remota ficam pausados; apenas leituras seguem.
+    ULONGLONG regenCooldownUntil = 0;
+    bool skipHeavyApply = false;
 
     while (true)
     {
@@ -413,6 +421,14 @@ int main()
             {
                 lastActiveHandle = activeHandle;
                 ForceUpdate = true;
+                // CRASH FIX (trocar arma fechava o jogo): durante ~1,2s apos a troca
+                // o loadout ainda esta em transicao (switch anim, viewmodel sendo
+                // recriado). Disparar RegenerateWeaponSkins nesse intervalo corria
+                // com a regeneracao interna do proprio jogo -> crash. Adiamos tanto
+                // a reaplicacao pesada quanto a regeneracao remota para depois da
+                // transicao terminar.
+                regenCooldownUntil = GetTickCount64() + 1200;
+                skipHeavyApply   = true;
             }
 
             if (skinManager->MusicKit.id > 0)
@@ -446,6 +462,7 @@ int main()
             for (const uintptr_t& weapon : weapons)
             {
                 if (!weapon) continue;
+                if (skipHeavyApply) break; // transicao de arma em andamento
 
                 const uintptr_t item    = weapon + Offsets::m_AttributeManager + Offsets::m_Item;
                 const uint16_t defIndex = mem.Read<uint16_t>(item + Offsets::m_iItemDefinitionIndex);
@@ -552,10 +569,14 @@ int main()
                 }
             }
 
-            if (ShouldUpdate || ForceUpdate)
+            if ((ShouldUpdate || ForceUpdate) && !skipHeavyApply)
                 UpdateWeapons(weapons);
 
             ForceUpdate = false;
+
+            // Fim da janela de transicao da troca de arma: retoma o ciclo normal.
+            if (skipHeavyApply && GetTickCount64() >= regenCooldownUntil)
+                skipHeavyApply = false;
 
             if (ShouldUpdate)
                 configManager->AutoSaveDebounced();

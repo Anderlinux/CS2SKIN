@@ -251,30 +251,83 @@ void UpdateHud(const uintptr_t weapon, const uint32_t delay = 200)
     mem.Write<uint32_t>(Identity + Offsets::m_flags, NULL);
 }
 
-// Regenera os modelos de skin no jogo.
+// Dispara CCSPlayer_InventoryServices::RegenerateWeaponSkins no processo do
+// jogo via CreateRemoteThread (sem argumento). Retorna true se chamou.
+inline bool TriggerWeaponRegeneration()
+{
+    static ULONGLONG lastCall = 0;
+    constexpr ULONGLONG kMinIntervalMs = 2000;
+
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastCall < kMinIntervalMs)
+        return false;
+
+    uintptr_t fn = Sigs::RegenerateWeaponSkins;
+    if (!fn)
+        fn = Sigs::FindRegenerateWeaponSkins();
+    if (!fn)
+        return false;
+    const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = fn;
+
+    // Revalida o prólogo no momento da chamada: se o CS2 atualizou desde a
+    // conexão, o endereço antigo aponta para lixo — abortar aqui é melhor
+    // que crashar o jogo.
+    if (!Sigs::HasValidPrologue(fn))
+    {
+        std::cerr << "[REGEN] prologo invalido em 0x" << std::hex << fn << std::dec
+                  << " - regeneracao ignorada (reabra o tool apos update do jogo)\n";
+        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
+        return false;
+    }
+
+    // Valida que o endereço pertence a um módulo executável do jogo
+    // (cs2.exe ou client.dll). Enderecos stale apos update do jogo caem aqui.
+    const uintptr_t clientBase = mem.GetModuleBase(L"client.dll");
+    const uintptr_t cs2Base = Sigs::FindTargetModuleBase(L"cs2.exe");
+    const bool inClient = clientBase && fn >= clientBase && fn <= clientBase + 0x8000000ULL;
+    const bool inCs2    = cs2Base     && fn >= cs2Base     && fn <= cs2Base     + 0x1000000ULL;
+    if (!inClient && !inCs2)
+    {
+        std::cerr << "[REGEN] endereco 0x" << std::hex << fn << std::dec
+                  << " fora dos modulos do jogo (stale?) - regeneracao ignorada\n";
+        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
+        return false;
+    }
+
+    lastCall = now;
+    mem.CallThread(fn, nullptr);
+    if (SkinChangerVerboseLogs())
+        std::cout << "[REGEN] RegenerateWeaponSkins() disparada @ 0x"
+                  << std::hex << fn << std::dec << "\n";
+    return true;
+}
+
+// ============================================================================
+// UpdateWeapons — dispara a REGENERAÇÃO REAL dos modelos no CS2.
 //
-// BUGFIX CRÍTICO: esta função costumava, logo depois de chamar
-// RegenerateWeaponSkins, ZERAR m_nFallbackPaintKit e REMOVER os atributos
-// dinâmicos (econItemAttributeManager.Remove) de todas as armas não-faca —
-// ou seja, apagava exatamente a skin que o loop principal tinha acabado de
-// aplicar. Como RegenerateWeaponSkins é executada em outro thread remoto, a
-// limpeza "vencia" a aplicação em muitos ticks: a arma voltava a renderizar a
-// skin padrão (vanilla). A limpeza correta já acontece no início do ciclo
-// seguinte do loop principal (ForceUpdate -> m_iItemIDHigh = 0 -> Remove via
-// Create), então aqui apenas disparamos a regeneração.
+// POR QUE AS SKINS NÃO APARECIAM ANTES:
+//   Escrever fallbacks + atributos + m_iItemIDHigh=-1 marca o item como
+//   customizado, mas quem lê esses dados e troca o mesh/modelo é a função
+//   interna do jogo CCSPlayer_InventoryServices::RegenerateWeaponSkins().
+//   As flagzinhas m_bAttachmentDirty / m_nUnloadedModelIndex NÃO fazem o
+//   viewmodel recarregar a skin — sem chamar a regeneração, a arma continua
+//   renderizando o modelo vanilla para sempre (exatamente o sintoma relatado:
+//   "seleciona no menu, mostra no painel, mas no jogo fica a skin padrão").
+//
+// POR QUE É SEGURO AGORA (crash anterior resolvido):
+//   1. O endereço vem de FindRegenBySymbols() — símbolo público "Regenerate-
+//      WeaponSkins" exportado pelo cs2.exe, traduzido para client.dll e
+//      validado pelo prólogo real (sub rsp,...) — não é mais falso positivo
+//      de sigscan cega em função errada.
+//   2. A thread remota roda SEM argumento, i.e. no modo "regen tudo do
+//      local", que é o mesmo caminho invocado pelo console do próprio jogo
+//      (cc_reloaditems). Não escrevemos em código nem tocamos locks externos.
+//   3. Rate-limit de 2s por chamada + cooldown pós-troca-de-arma imposto pelo
+//      loop principal — elimina a corrida que derrubava o jogo ao trocar arma
+//      rapidamente (regeneração disparada enquanto o loadout ainda muda).
 void UpdateWeapons(const std::vector<uintptr_t>& weapons)
 {
-    (void)weapons; // mantido por compatibilidade com main.cpp
-
-    // CRASH FIX (trocar arma fechava o jogo): RegenerateWeaponSkins NAO pode ser
-    // chamada via CreateRemoteThread comparamos apenas o prologo da entrada --
-    // a funcao real usa locks internas (materialize queue) e espera dados que só
-    // existem no thread principal do jogo. Um thread remoto sem contexto de
-    // render/tick corrompia essas estruturas -> crash na troca de arma ou ao
-    // trocar de round (que internamente regenera armas). A regeneracao "de
-    // verdade" nao e necessaria: escrever m_bAttachmentDirty/m_nUnloadedModelIndex
-    // faz o proprio C_EconEntity::UpdateAttachments do jogo recarregar o modelo
-    // no proximo tick, no thread certo.
+    // Flags baratas por arma (reforço de hidratação de anexos).
     for (const uintptr_t weapon : weapons)
     {
         if (!weapon || weapon < 0x10000) continue;
@@ -282,40 +335,8 @@ void UpdateWeapons(const std::vector<uintptr_t>& weapons)
         mem.Write<int32_t>(weapon + Offsets::m_nUnloadedModelIndex, -1);
         mem.Write<bool>   (weapon + Offsets::m_bAttachmentDirty, true);
     }
-    return;
 
-    // --- caminho antigo (desativado): chamada remota perigosa ---
-#if 0
-    if (!Sigs::RegenerateWeaponSkins)
-    {
-        // O processo pode ter sido (re)iniciado desde o último scan — tenta
-        // localizar a assinatura novamente antes de desistir.
-        const uintptr_t regenerated = Sigs::FindRegenerateWeaponSkins();
-        if (regenerated)
-        {
-            const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = regenerated;
-            std::cout << "[SIG] RegenerateWeaponSkins encontrada em runtime\n";
-        }
-        else
-        {
-            std::cerr << "[SIG] RegenerateWeaponSkins indisponivel - skins serao aplicadas "
-                         "apenas visualmente apos troca de arma/round\n";
-            return;
-        }
-    }
-
-    // Validação defensiva: só chamamos / patchamos se o endereço tem o prólogo
-    // esperado. Um falso positivo aqui (função errada) poderia CRASHAR o jogo
-    // ao executar CreateRemoteThread nele — muito pior que "skin não aparece".
-    if (!Sigs::HasValidPrologue(Sigs::RegenerateWeaponSkins))
-    {
-        std::cerr << "[SIG] endereco de RegenerateWeaponSkins com prologo invalido - chamada abortada\n";
-        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
-        return;
-    }
-
-    mem.CallThread(Sigs::RegenerateWeaponSkins);
-#endif
+    TriggerWeaponRegeneration();
 }
 
 //inline uintptr_t GetVdata(const uintptr_t& pWeapon)

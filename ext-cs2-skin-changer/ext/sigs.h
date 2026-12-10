@@ -135,6 +135,15 @@ namespace Sigs
     }
 
     // Camada 1: símbolo público exportado pelo cs2.exe.
+    //
+    // CORREÇÃO IMPORTANTE: o export "RegenerateWeaponSkins" do cs2.exe é um
+    // *thunk* que só existe no módulo base (cs2.exe) — NÃO existe cópia em
+    // client.dll. O código antigo convertia RVA -> offset de ARQUIVO e somava
+    // em client.dll, apontando para dados aleatórios. Isso explica os logs
+    // "[SIG] Found RegenerateWeaponSkins (primary)" (sigscan falso) seguidos
+    // de nada acontecer no jogo: a regeneração real nunca foi chamada no
+    // endereço certo. Agora usamos diretamente VA(cs2Base + rva), validando o
+    // prólogo na MEMÓRIA do próprio cs2.exe via ReadProcessMemory.
     inline uintptr_t FindRegenBySymbols()
     {
         const std::wstring exePath = GetProcessExePath(mem.processId);
@@ -169,15 +178,43 @@ namespace Sigs
             if (cs2Base && pSym->Address > cs2Base)
             {
                 const uint64_t rva = static_cast<uint64_t>(pSym->Address) - cs2Base;
-                uint64_t fileOff = 0;
-                if (RvaToFileOffset(exePath, rva, fileOff))
+                // Le direto da memória do alvo (VA real do thunk em cs2.exe).
+                uint8_t bytes[3]{};
+                SIZE_T rd = 0;
+                if (ReadProcessMemory(mem.hProcess, reinterpret_cast<LPCVOID>(pSym->Address),
+                                      bytes, sizeof(bytes), &rd) && rd == sizeof(bytes))
                 {
-                    const uintptr_t clientBase = mem.GetModuleBase(L"client.dll");
-                    if (clientBase && HasValidPrologue(clientBase + fileOff))
+                    const bool prologueOk =
+                        (bytes[0] == 0x48 && (bytes[1] == 0x83 || bytes[1] == 0x81) && bytes[2] == 0xEC);
+                    const bool jmpThunk = (bytes[0] == 0xFF && bytes[1] == 0x25); // jmp [rip+disp32]
+                    if (prologueOk || jmpThunk)
                     {
-                        result = clientBase + fileOff;
-                        std::cout << "[SIG] RegenerateWeaponSkins via SIMBOLO @ client.dll+0x"
-                                  << std::hex << fileOff << std::dec << "\n";
+                        uintptr_t addr = static_cast<uintptr_t>(pSym->Address);
+                        if (jmpThunk)
+                        {
+                            // Thunk de import: resolve o alvo do jmp [rip+disp32].
+                            const int32_t disp = [&]{
+                                int32_t d = 0;
+                                SIZE_T r2 = 0;
+                                ReadProcessMemory(mem.hProcess,
+                                    reinterpret_cast<LPCVOID>(addr + 2), &d, sizeof(d), &r2);
+                                return r2 == sizeof(d) ? d : 0;
+                            }();
+                            uintptr_t ptrSlot = addr + 6 + static_cast<uintptr_t>(static_cast<int64_t>(disp));
+                            const uintptr_t target = mem.Read<uintptr_t>(ptrSlot);
+                            if (target > 0x10000 && target < 0x7FFFFFFFFFFFULL)
+                                addr = target;
+                        }
+                        result = addr;
+                        std::cout << "[SIG] RegenerateWeaponSkins via SIMBOLO @ cs2.exe+0x"
+                                  << std::hex << rva << std::dec
+                                  << " (VA 0x" << std::hex << result << std::dec << ")\n";
+                    }
+                    else
+                    {
+                        std::cerr << "[SIG] simbolo resolveu mas prologo inesperado ("
+                                  << std::hex << (int)bytes[0] << " " << (int)bytes[1]
+                                  << " " << (int)bytes[2] << std::dec << ") - descartado\n";
                     }
                 }
             }
