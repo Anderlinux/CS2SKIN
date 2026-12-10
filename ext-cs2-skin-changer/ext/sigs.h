@@ -1,6 +1,7 @@
 #include <iostream>
 #include <string>
 #include <algorithm>
+#include <cstring>
 #include <vector>
 #include <windows.h>
 #include <dbghelp.h>
@@ -140,7 +141,15 @@ namespace Sigs
         if (exePath.empty()) return 0;
 
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
-        if (!SymInitialize(mem.hProcess, exePath.c_str(), TRUE))
+        // SymInitialize espera string ANSI; converte o caminho wide -> UTF-8.
+        std::string exePathA;
+        {
+            const int need = WideCharToMultiByte(CP_UTF8, 0, exePath.c_str(), (int)exePath.size(), nullptr, 0, nullptr, nullptr);
+            exePathA.resize(need > 0 ? need : 0);
+            if (need > 0)
+                WideCharToMultiByte(CP_UTF8, 0, exePath.c_str(), (int)exePath.size(), exePathA.data(), need, nullptr, nullptr);
+        }
+        if (!SymInitialize(mem.hProcess, exePathA.c_str(), TRUE))
             return 0;
 
         uintptr_t result = 0;
@@ -148,7 +157,8 @@ namespace Sigs
         wchar_t nameBuf[256];
         bufW.SizeOfStruct = sizeof(SYMBOL_INFOW);
         bufW.MaxNameLen = 255;
-        bufW.Name = nameBuf;
+        // SYMBOL_INFOW.Name e um buffer de tamanho variavel no final da struct.
+        std::memcpy(&bufW.Name, nameBuf, sizeof(nameBuf));
 
         if (SymFromNameW(mem.hProcess, L"RegenerateWeaponSkins", &bufW))
         {

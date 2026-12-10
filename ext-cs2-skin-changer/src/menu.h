@@ -1111,7 +1111,7 @@ void UpdateActiveMenuDef(const uintptr_t localPlayer)
     if (newDef != WeaponsEnum::none && newDef != CurrentWeaponDef) {
         CurrentWeaponDef = newDef;
         for (int i = 0; i < (int)WeaponList.size(); i++) {
-            if (WeaponList[i].second == CurrentWeaponDef) {
+            if (WeaponList[i].def == CurrentWeaponDef) {
                 selectedWeaponListIdx = i;
                 break;
             }
