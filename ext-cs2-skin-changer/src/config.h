@@ -33,6 +33,31 @@ inline bool SkinChangerVerboseLogs()
 #endif
 }
 
+// Diagnostico [XRAY] ligado por padrao (e ele que explica "skin nao aparece no
+// jogo"). Defina EXT_CS2_SKIN_QUIET=1 no ambiente para silenciar o spam.
+inline bool SkinChangerQuietLogs()
+{
+#if defined(_MSC_VER)
+    static int cached = -1;
+    if (cached < 0)
+    {
+        char* buf = nullptr;
+        size_t sz = 0;
+        cached = (_dupenv_s(&buf, &sz, "EXT_CS2_SKIN_QUIET") == 0 && buf && buf[0] == '1') ? 1 : 0;
+        free(buf);
+    }
+    return cached == 1;
+#else
+    static int cached = -1;
+    if (cached < 0)
+    {
+        const char* v = std::getenv("EXT_CS2_SKIN_QUIET");
+        cached = (v && v[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+#endif
+}
+
 class CConfigManager
 {
 private:

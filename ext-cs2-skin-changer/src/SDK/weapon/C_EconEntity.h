@@ -252,23 +252,86 @@ void UpdateHud(const uintptr_t weapon, const uint32_t delay = 200)
     mem.Write<uint32_t>(Identity + Offsets::m_flags, NULL);
 }
 
+// Valida que o endereco pertence a um modulo executavel do jogo.
+// Enderecos stale apos update do jogo caem aqui — chamar CreateRemoteThread
+// num endereco invalido encerra a thread remota na hora (a "regeneracao" nunca
+// roda e a skin fica vanilla) ou, pior, executa lixo como codigo -> crash.
+inline bool IsFnInsideGameModule(const uintptr_t fn)
+{
+    const uintptr_t clientBase = mem.GetModuleBase(L"client.dll");
+    const uintptr_t cs2Base = Sigs::FindTargetModuleBase(L"cs2.exe");
+    const bool inClient = clientBase && fn >= clientBase && fn <= clientBase + 0x8000000ULL;
+    const bool inCs2    = cs2Base     && fn >= cs2Base     && fn <= cs2Base     + 0x1000000ULL;
+    return inClient || inCs2;
+}
+
 // Dispara CCSPlayer_InventoryServices::RegenerateWeaponSkins no processo do
 // jogo via CreateRemoteThread (sem argumento). Retorna true se chamou.
 inline bool TriggerWeaponRegeneration()
 {
     static ULONGLONG lastCall = 0;
+    static int retryCount = 0;          // re-resolucoes ja tentadas
     constexpr ULONGLONG kMinIntervalMs = 2000;
+    constexpr int kMaxRetries = 5;      // tenta em ~3 ciclos de reaplicacao (1,5s cada)
+    constexpr ULONGLONG kRetryDelayMs = 5000;
 
     const ULONGLONG now = GetTickCount64();
     if (now - lastCall < kMinIntervalMs)
         return false;
 
+    // BUGFIX (causa raiz do "no jogo fica sempre na skin padrao"):
+    //   main.cpp resolvia a funcao UMA unica vez, logo apos Connect(), quando o
+    //   CS2 ainda esta no menu/main. Nesse momento os modulos (client.dll etc.)
+    //   ainda nem estao mapeados: FindRegenBySymbols() falha e o sigscan global
+    //   retorna 0. O resultado era armazenado em `const auto RegenerateWeaponSkins`
+    //   (sigs.h) e NUNCA era re-resolvido depois — TriggerWeaponRegeneration()
+    //   saia por `if (!fn) return false;` para sempre. As skins eram escritas na
+    //   memoria (por isso o menu mostrava tudo certo), mas o jogo jamais era
+    //   avisado para regenerar os modelos -> renderizacao continuava vanilla.
+    //   Agora: se o cache esta vazio/invalido, re-resolvemos AQUI, a cada chamada
+    //   (rate-limited), inclusive dentro do loop principal — tarde o suficiente
+    //   para os modulos ja existirem.
     uintptr_t fn = Sigs::RegenerateWeaponSkins;
+
+    // Stale? (update do jogo durante a sessao, ou endereco fora dos modulos)
+    if (fn && !IsFnInsideGameModule(fn))
+    {
+        std::cerr << "[REGEN] cache stale em 0x" << std::hex << fn << std::dec
+                  << " (fora dos modulos) - re-resolvendo\n";
+        fn = 0;
+        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
+        retryCount = 0;
+    }
+
     if (!fn)
+    {
+        if (retryCount >= kMaxRetries)
+            return false; // desiste silenciosamente (log ja foi feito na 1a tentativa)
+        retryCount++;
+        lastCall = now;
+
         fn = Sigs::FindRegenerateWeaponSkins();
-    if (!fn)
-        return false;
-    const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = fn;
+        if (fn && !IsFnInsideGameModule(fn))
+        {
+            // Sigscan pode casar numa base stale enquanto o jogo carrega/mapa
+            // mudou — nao confiar nesse endereco ate validar de novo.
+            std::cerr << "[REGEN] endereco resolvido 0x" << std::hex << fn << std::dec
+                      << " fora dos modulos do jogo - descartado (tentativa "
+                      << retryCount << "/" << kMaxRetries << ")\n";
+            fn = 0;
+        }
+        if (!fn)
+        {
+            // Adiar proxima tentativa: no menu do CS2 os modulos podem ainda nao
+            // estar carregados; ao entrar na partida eles aparecem e uma nova
+            // resolucao entao funciona.
+            Sleep(kRetryDelayMs);
+            return false;
+        }
+        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = fn;
+        std::cout << "[REGEN] RegenerateWeaponSkins resolvida em tempo de execucao @ 0x"
+                  << std::hex << fn << std::dec << "\n";
+    }
 
     // Revalida o prólogo no momento da chamada: se o CS2 atualizou desde a
     // conexão, o endereço antigo aponta para lixo — abortar aqui é melhor
@@ -278,20 +341,7 @@ inline bool TriggerWeaponRegeneration()
         std::cerr << "[REGEN] prologo invalido em 0x" << std::hex << fn << std::dec
                   << " - regeneracao ignorada (reabra o tool apos update do jogo)\n";
         const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
-        return false;
-    }
-
-    // Valida que o endereço pertence a um módulo executável do jogo
-    // (cs2.exe ou client.dll). Enderecos stale apos update do jogo caem aqui.
-    const uintptr_t clientBase = mem.GetModuleBase(L"client.dll");
-    const uintptr_t cs2Base = Sigs::FindTargetModuleBase(L"cs2.exe");
-    const bool inClient = clientBase && fn >= clientBase && fn <= clientBase + 0x8000000ULL;
-    const bool inCs2    = cs2Base     && fn >= cs2Base     && fn <= cs2Base     + 0x1000000ULL;
-    if (!inClient && !inCs2)
-    {
-        std::cerr << "[REGEN] endereco 0x" << std::hex << fn << std::dec
-                  << " fora dos modulos do jogo (stale?) - regeneracao ignorada\n";
-        const_cast<uintptr_t&>(Sigs::RegenerateWeaponSkins) = 0;
+        retryCount = 0; // endereco era lixo -> permite re-resolver do zero
         return false;
     }
 

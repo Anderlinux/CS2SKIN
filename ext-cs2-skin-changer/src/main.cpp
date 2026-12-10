@@ -323,9 +323,14 @@ int main()
         {
             // Aviso explícito: sem essa função o jogo NUNCA regenera os modelos de
             // skin — as mudanças ficam invisíveis dentro do jogo (skin padrão).
-            std::cerr << "AVISO: assinatura de RegenerateWeaponSkins nao encontrada!\n"
-                         "       As skins serao escritas na memoria mas o jogo nao vai\n"
-                         "       re-renderiza-las. Atualize as patterns em ext/sigs.h. (dump: "
+            // NAO e fatal: TriggerWeaponRegeneration() tenta re-resolver a funcao
+            // em tempo de execucao dentro do loop (os modulos do jogo podem ainda
+            // nao estar carregados neste ponto, ex.: tool aberto no menu do CS2).
+            std::cerr << "AVISO: assinatura de RegenerateWeaponSkins nao encontrada AINDA!\n"
+                         "       As skins serao escritas na memoria mas o jogo so vai\n"
+                         "       re-renderiza-las quando a funcao for resolvida (nova\n"
+                         "       tentativa automatica ao entrar numa partida). Se nunca\n"
+                         "       resolver, atualize as patterns em ext/sigs.h. (dump: "
                       << kDumpVersion << ")\n";
         }
     }
@@ -554,7 +559,11 @@ int main()
             // DIAGNOSTICO: a cada ciclo forcado, mostra o estado REAL da arma em
             // memoria. Se "paint=" aparecer 0 ou "itemid" != -1, as escritas nao
             // pegaram; se "model=" continuar com "_vanilla", o jogo rejeitou a skin.
-            if ((ShouldUpdate || ForceUpdate) && SkinChangerVerboseLogs())
+            // SKIN FIX: os logs [XRAY] agora saem SEMPRE quando uma aplicacao e
+            // forcada — sao eles que mostram ao usuario POR QUE a skin continua
+            // padrao no jogo (ex.: RegenerateWeaponSkins nunca resolvida).
+            // EXT_CS2_SKIN_QUIET=1 para silenciar.
+            if ((ShouldUpdate || ForceUpdate) && !SkinChangerQuietLogs())
             {
                 for (const uintptr_t weapon : weapons)
                 {
